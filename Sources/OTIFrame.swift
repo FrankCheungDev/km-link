@@ -2,10 +2,10 @@
 // OTi 64 KB frame + uPipe XML encoding/decoding.
 //
 // Frame layout (header words little-endian):
-//   0x00 u32 sequence (matches sequence on TX; on RX may be rolling index)
-//   0x04 u32 sequence
-//   0x08 u32 0
-//   0x0C u32 1
+//   0x00 u32 blockSequence (monotonic +1 per 64 KB frame block across the session)
+//   0x04 u32 messageSequence (monotonic +1 per OTi message/frame)
+//   0x08 u32 fragmentIndex (0 ..< totalFragments)
+//   0x0C u32 totalFragments
 //   0x10 u32 payloadLength
 //   0x14 u8  payloadType
 // For payloadType == 0x39 (XML command):
@@ -61,14 +61,19 @@ public struct OTIFrame {
 
     public func encoded() -> Data {
         encodedBlock(bodySlice: serializedBody().prefix(Self.maxBlockPayload),
+                     blockSequence: sequence,
                      fragmentIndex: 0,
                      totalFragments: 1)
     }
 
-    public func encodedBlocks() -> [Data] {
+    public func encodedBlocks(startingBlockSequence: UInt32? = nil) -> [Data] {
+        let baseBlockSeq = startingBlockSequence ?? sequence
         let body = serializedBody()
         if body.count <= Self.maxBlockPayload {
-            return [encodedBlock(bodySlice: body[...], fragmentIndex: 0, totalFragments: 1)]
+            return [encodedBlock(bodySlice: body[...],
+                                 blockSequence: baseBlockSeq,
+                                 fragmentIndex: 0,
+                                 totalFragments: 1)]
         }
         let total = (body.count + Self.maxBlockPayload - 1) / Self.maxBlockPayload
         var blocks: [Data] = []
@@ -78,6 +83,7 @@ public struct OTIFrame {
             let end = min(start + Self.maxBlockPayload, body.count)
             blocks.append(encodedBlock(
                 bodySlice: body[start..<end],
+                blockSequence: baseBlockSeq &+ UInt32(index),
                 fragmentIndex: UInt32(index),
                 totalFragments: UInt32(total)))
         }
@@ -85,13 +91,14 @@ public struct OTIFrame {
     }
 
     private func encodedBlock(bodySlice: Data.SubSequence,
+                              blockSequence: UInt32,
                               fragmentIndex: UInt32,
                               totalFragments: UInt32) -> Data {
         var out = Data(count: Self.frameSize)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
             p.withMemoryRebound(to: UInt32.self) { w in
-                w[0] = totalFragments > 1 ? 1 : sequence
+                w[0] = blockSequence
                 w[1] = sequence
                 w[2] = fragmentIndex
                 w[3] = totalFragments
@@ -565,6 +572,13 @@ public protocol OTITransport {
 
 public protocol OTIMultiBlockTransport: OTITransport {
     func sendBlocks(_ blocks: [Data]) throws
+    func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws
+}
+
+public extension OTIMultiBlockTransport {
+    func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws {
+        try sendBlocks(blocks)
+    }
 }
 
 public protocol OTIHIDTransport: OTITransport {
@@ -577,6 +591,7 @@ public protocol OTIHIDTransport: OTITransport {
 public final class OTISession {
     private let transport: OTITransport
     private var nextSequence: UInt32 = 1
+    private var nextBlockSequence: UInt32 = 1
 
     public init(transport: OTITransport) { self.transport = transport }
 
@@ -688,8 +703,13 @@ public final class OTISession {
         }
     }
 
-    public func sendFileStream(sessionFileID: UInt32, handle: FileHandle, fileSize: UInt64) throws {
-        let chunkSize = 65000
+    public func sendFileStream(
+        sessionFileID: UInt32,
+        handle: FileHandle,
+        fileSize: UInt64,
+        chunkSize: Int = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: OTIFileTransfer.defaultOutgoingBlocksPerFrame)
+    ) throws {
+        let effectiveChunkSize = max(1, chunkSize)
         if fileSize == 0 {
             let payload = OTIFileTransfer.encodeFileData(
                 sessionFileID: sessionFileID,
@@ -699,10 +719,10 @@ public final class OTISession {
             try sendFrame(payloadType: 0xA3, payload: payload)
             return
         }
-        let total = UInt32((fileSize + UInt64(chunkSize) - 1) / UInt64(chunkSize))
+        let total = UInt32((fileSize + UInt64(effectiveChunkSize) - 1) / UInt64(effectiveChunkSize))
         var index: UInt32 = 1
         while index <= total {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            let chunk = try handle.read(upToCount: effectiveChunkSize) ?? Data()
             if chunk.isEmpty { break }
             let payload = OTIFileTransfer.encodeFileData(
                 sessionFileID: sessionFileID,
@@ -714,14 +734,19 @@ public final class OTISession {
         }
     }
 
-    public func fulfillDownloadRequest(_ request: OTIFileTransfer.DownloadRequest,
-                                       validatePath: ((String) -> Bool)? = nil,
-                                       onSent: ((String, UInt64) -> Void)? = nil,
-                                       onError: ((String) -> Void)? = nil) throws {
+    public func fulfillDownloadRequest(
+        _ request: OTIFileTransfer.DownloadRequest,
+        chunkSize: Int = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: OTIFileTransfer.defaultOutgoingBlocksPerFrame),
+        validatePath: ((String) -> Bool)? = nil,
+        onSent: ((String, UInt64) -> Void)? = nil,
+        onError: ((String) -> Void)? = nil
+    ) throws {
         try sendFrame(payloadType: 0xA1, payload: OTIFileTransfer.encodeDownloadAck(multiSessionID: request.multiSessionID))
+        var hadError = false
         for file in request.files {
             let allowed = validatePath?(file.path) ?? file.path.hasPrefix("/Users/")
             guard allowed else {
+                hadError = true
                 onError?("refused path: \(file.path)")
                 continue
             }
@@ -734,15 +759,17 @@ public final class OTISession {
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
 
-                try sendFileStream(sessionFileID: file.fileID, handle: handle, fileSize: size)
+                try sendFileStream(sessionFileID: file.fileID, handle: handle, fileSize: size, chunkSize: chunkSize)
                 try sendFrame(
                     payloadType: 0x37,
                     payload: OTIFileTransfer.encodeFileAttributes(createdAt: created, modifiedAt: modified, accessedAt: modified))
                 onSent?(file.path, size)
             } catch {
+                hadError = true
                 onError?("\(file.path): \(error)")
             }
         }
+        guard !hadError else { return }
         try sendFrame(payloadType: 0xA7, payload: OTIFileTransfer.encodeDownloadFinish(multiSessionID: request.multiSessionID))
     }
 
@@ -751,14 +778,21 @@ public final class OTISession {
         return OTIFrame.decode(data)
     }
 
-    public func sendFrame(payloadType: UInt8, payload: Data) throws {
+    public func sendFrame(payloadType: UInt8, payload: Data, maxTransportAttempts: Int? = nil) throws {
         let frame = OTIFrame(sequence: nextSequence, payloadType: payloadType, payload: payload)
-        nextSequence += 1
-        let blocks = frame.encodedBlocks()
-        if blocks.count == 1 {
+        let blocks = frame.encodedBlocks(startingBlockSequence: nextBlockSequence)
+        nextSequence &+= 1
+        nextBlockSequence &+= UInt32(blocks.count)
+        if let multi = transport as? OTIMultiBlockTransport {
+            if let maxTransportAttempts {
+                try multi.sendBlocks(blocks, maxAttempts: maxTransportAttempts)
+            } else if blocks.count == 1 {
+                try transport.send(frame: blocks[0])
+            } else {
+                try multi.sendBlocks(blocks)
+            }
+        } else if blocks.count == 1 {
             try transport.send(frame: blocks[0])
-        } else if let multi = transport as? OTIMultiBlockTransport {
-            try multi.sendBlocks(blocks)
         } else {
             for block in blocks {
                 try transport.send(frame: block)

@@ -36,6 +36,7 @@ final class LinkNode {
     var onDragHandoffCompleted: (() -> Void)?
     var onPeerOnlineChanged: ((Bool) -> Void)?
     var onUSBControlLost: (() -> Void)?
+    var onFileProgress: ((String, UInt64, UInt64, Double) -> Void)?
 
     private let usb = USBLink()
     private let usbQueue = DispatchQueue(label: "kmlink.usb")
@@ -47,6 +48,9 @@ final class LinkNode {
     private var timer: DispatchSourceTimer?
     private var consecutivePollErrors = 0
     private var consecutiveHIDFailures = 0
+    private var outgoingPumpScheduled = false
+    private var outgoingWakeWorkItem: DispatchWorkItem?
+    private var peerEndedMasterDuringDrain = false
     /// While a KM switch is in flight the bridge must not be polled between the
     /// readiness poll and the 64 KB data-out: background polls measurably make
     /// the data-out abort (standalone probe: 8/8 success with no polling, 2/8
@@ -138,9 +142,17 @@ final class LinkNode {
             }
         }
         usb.onKMSwitchToLocal = { [weak self] info in
+            if let self {
+                self.clearPendingMouseMoves()
+                self.peerEndedMasterDuringDrain = true
+            }
             DispatchQueue.main.async { self?.onUSBKMSwitchToLocal?(info) }
         }
         usb.onKMRemoteEnded = { [weak self] info in
+            if let self {
+                self.clearPendingMouseMoves()
+                self.peerEndedMasterDuringDrain = true
+            }
             DispatchQueue.main.async { self?.onUSBKMRemoteEnded?(info) }
         }
         usb.onRemoteScreenInfo = { [weak self] w, h in
@@ -149,6 +161,20 @@ final class LinkNode {
         usb.onFileSent = { [weak self] path, size in
             let name = URL(fileURLWithPath: path).lastPathComponent
             DispatchQueue.main.async { self?.onLog?("USB sent \(name) (\(size) bytes)") }
+        }
+        usb.onFileProgress = { [weak self] path, sent, total, speedMBps in
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let pct = total > 0 ? Int((Double(sent) * 100.0 / Double(total)).rounded()) : 100
+            let sentMB = String(format: "%.1f", Double(sent) / (1024.0 * 1024.0))
+            let totalMB = String(format: "%.1f", Double(total) / (1024.0 * 1024.0))
+            let speedText = String(format: "%.1f", speedMBps)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if total >= 1_048_576 {
+                    self.onLog?("USB sending \(name): \(pct)% (\(sentMB)/\(totalMB) MB, \(speedText) MB/s)")
+                }
+                self.onFileProgress?(path, sent, total, speedMBps)
+            }
         }
         usb.onFileError = { [weak self] message in
             DispatchQueue.main.async { self?.onLog?("USB file error: \(message)") }
@@ -180,41 +206,98 @@ final class LinkNode {
             do {
                 try self.usb.pump()
                 self.consecutivePollErrors = 0
+                if self.usb.hasPendingOutgoingTransfer {
+                    self.scheduleOutgoingTransferStep()
+                }
             } catch {
-                // A rejected write (transient bridge state) must not drop the
-                // session; only read/poll failures count towards the limit.
-                let text = String(describing: error)
-                if text.contains("code=-3") {
-                    if !self.reportedPeerOffline {
-                        self.reportedPeerOffline = true
-                        DispatchQueue.main.async {
-                            self.onLog?("Other PC offline: the bridge reports remote host status 0x01 — "
-                                + "start GO! Bridge on the Windows machine")
-                            self.onPeerOnlineChanged?(false)
-                        }
-                    } else {
-                        DispatchQueue.main.async { self.onUSBControlLost?() }
-                    }
-                    return
-                }
-                if text.contains("write failed") {
-                    if self.consecutivePollErrors == 0 {
-                        DispatchQueue.main.async { self.onLog?("USB write skipped (bridge busy)") }
-                    }
-                    return
-                }
-                self.consecutivePollErrors += 1
-                if self.consecutivePollErrors == 1 {
-                    DispatchQueue.main.async { self.onLog?("USB transient poll error: \(error)") }
-                }
-                if self.consecutivePollErrors >= 5 {
-                    self.usb.stop()
-                    DispatchQueue.main.async { self.onLog?("USB read failed: \(error)") }
-                }
+                self.handlePumpError(error)
             }
         }
         timer.resume()
         self.timer = timer
+    }
+
+    private func handlePumpError(_ error: Error) {
+        // A rejected write (transient bridge state) must not drop the
+        // session; only read/poll failures count towards the limit.
+        let text = String(describing: error)
+        if text.contains("code=-3") {
+            if !reportedPeerOffline {
+                reportedPeerOffline = true
+                DispatchQueue.main.async {
+                    self.onLog?("Other PC offline: the bridge reports remote host status 0x01 — "
+                        + "start GO! Bridge on the Windows machine")
+                    self.onPeerOnlineChanged?(false)
+                }
+            } else {
+                DispatchQueue.main.async { self.onUSBControlLost?() }
+            }
+            return
+        }
+        if text.contains("write failed") {
+            if consecutivePollErrors == 0 {
+                DispatchQueue.main.async { self.onLog?("USB write skipped (bridge busy)") }
+            }
+            return
+        }
+        consecutivePollErrors += 1
+        if consecutivePollErrors == 1 {
+            DispatchQueue.main.async { self.onLog?("USB transient poll error: \(error)") }
+        }
+        if consecutivePollErrors >= 5 {
+            cancelOutgoingTransferSchedule()
+            usb.stop()
+            DispatchQueue.main.async { self.onLog?("USB read failed: \(error)") }
+        }
+    }
+
+    private func cancelOutgoingTransferSchedule() {
+        outgoingWakeWorkItem?.cancel()
+        outgoingWakeWorkItem = nil
+        outgoingPumpScheduled = false
+    }
+
+    private func scheduleOutgoingTransferStep() {
+        guard running, usb.state == .connected, usb.hasPendingOutgoingTransfer else { return }
+        guard !outgoingPumpScheduled else { return }
+        outgoingPumpScheduled = true
+        let now = Date()
+        let nextAt = usb.nextOutgoingTransferAttemptAt ?? now
+        let delay = max(0, nextAt.timeIntervalSince(now))
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.outgoingPumpScheduled = false
+            self.outgoingWakeWorkItem = nil
+            self.runOutgoingTransferStep()
+        }
+        outgoingWakeWorkItem = item
+        if delay > 0.005 {
+            usbQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        } else {
+            usbQueue.async(execute: item)
+        }
+    }
+
+    private func runOutgoingTransferStep() {
+        guard running, usb.state == .connected else { return }
+        do {
+            try usb.pump()
+            consecutivePollErrors = 0
+        } catch {
+            handlePumpError(error)
+        }
+        guard running, usb.state == .connected, usb.hasPendingOutgoingTransfer else { return }
+        do {
+            let more = try usb.stepOutgoingTransfer()
+            if more {
+                scheduleOutgoingTransferStep()
+            }
+        } catch {
+            DispatchQueue.main.async { self.onLog?("USB file transfer step failed: \(error)") }
+            if usb.hasPendingOutgoingTransfer {
+                scheduleOutgoingTransferStep()
+            }
+        }
     }
 
     /// Slows the bridge poll loop down while a KM switch command is in flight.
@@ -246,6 +329,7 @@ final class LinkNode {
         timer?.cancel()
         timer = nil
         usbQueue.sync {
+            cancelOutgoingTransferSchedule()
             usb.stop()
         }
         running = false
@@ -290,6 +374,7 @@ final class LinkNode {
 
     func disconnect() {
         usbQueue.async { [weak self] in
+            self?.cancelOutgoingTransferSchedule()
             self?.usb.stop()
         }
         isListening = false
@@ -344,13 +429,10 @@ final class LinkNode {
 
     func startUSBRemoteControl(direction: Int, x: Int, y: Int, width: Int, height: Int,
                                mouseButtons: UInt8 = 0) {
-        hidLock.lock()
-        pendingMouseDX = 0
-        pendingMouseDY = 0
-        mouseFlushScheduled = false
-        hidLock.unlock()
+        clearPendingMouseMoves()
         usbQueue.async { [weak self] in
             guard let self else { return }
+            self.peerEndedMasterDuringDrain = false
             if (mouseButtons & 0x01) != 0 {
                 let draggedFiles = USBLink.readDragPasteboardFileURLs()
                 if !draggedFiles.isEmpty {
@@ -375,6 +457,7 @@ final class LinkNode {
         let leftButtonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
         usbQueue.async { [weak self] in
             guard let self else { return }
+            self.peerEndedMasterDuringDrain = false
             if leftButtonDown {
                 let dragged = USBLink.readDragPasteboardFileURLs()
                 if !dragged.isEmpty {
@@ -473,7 +556,27 @@ final class LinkNode {
     /// of that machine", because our own cursor is pinned on the exit edge.
     var onPeerCursorMaybeExited: (() -> Void)?
 
+    private func clearPendingMouseMoves() {
+        hidLock.lock()
+        pendingMouseDX = 0
+        pendingMouseDY = 0
+        mouseFlushScheduled = false
+        hidLock.unlock()
+    }
+
     private func flushPendingMouseMoves() {
+        if usb.hasQueuedRx {
+            do {
+                try usb.pump()
+                consecutivePollErrors = 0
+            } catch {
+                handlePumpError(error)
+            }
+        }
+        if peerEndedMasterDuringDrain {
+            clearPendingMouseMoves()
+            return
+        }
         hidLock.lock()
         let dx = pendingMouseDX
         let dy = pendingMouseDY

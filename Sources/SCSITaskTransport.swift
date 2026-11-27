@@ -113,6 +113,8 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
         }
     }
 
+    private static let zeroBlock64K = Data(count: OTIFrame.frameSize)
+
     private let lock = NSLock()
     private var handle: OpaquePointer?
     private var rxQueue: [Data] = []
@@ -132,6 +134,12 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
         lock.lock()
         defer { lock.unlock() }
         return handle != nil
+    }
+
+    public var hasQueuedRx: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !rxQueue.isEmpty
     }
 
     public var lastPollStatusByte: UInt8? {
@@ -251,6 +259,10 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
     /// Sends one or more 64 KB fragment blocks followed by a 64 KB zero
     /// companion block.
     public func sendBlocks(_ blocks: [Data]) throws {
+        try sendBlocks(blocks, maxAttempts: 4)
+    }
+
+    public func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws {
         guard !blocks.isEmpty else { return }
         var paddedBlocks: [Data] = []
         paddedBlocks.reserveCapacity(blocks.count)
@@ -269,7 +281,7 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
         // pending makes the data-out abort 1.28 s later with CHECK CONDITION
         // (NO SENSE). Draining RX until the poll reports idle first, and
         // retrying with a short delay, turned 2/8 successes into 8/8.
-        let attempts = 4
+        let attempts = max(1, maxAttempts)
         var lastError: Error = TransportError.notConnected
         for attempt in 1...attempts {
             lock.lock()
@@ -290,7 +302,7 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
                     if status == 0x06 {
                         _ = try waitForTxReadyLocked(h, txBlocks: 1)
                     }
-                    try sendRawBlockLocked(h, bytes: Data(count: OTIFrame.frameSize))
+                    try sendRawBlockLocked(h, bytes: Self.zeroBlock64K)
                     return nil
                 } catch {
                     return error
@@ -300,6 +312,9 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
 
             guard let error = result else { return }
             lastError = error
+            if Self.isPeerOfflineError(error) {
+                break
+            }
             if attempt < attempts {
                 usleep(200_000)
             }

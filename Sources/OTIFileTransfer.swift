@@ -47,6 +47,17 @@ public struct OTIFileNode: Equatable {
 
 public enum OTIFileTransfer {
     public static let nodeInfoSize = 824
+    public static let fileDataHeaderSize = 17
+    public static let defaultOutgoingBlocksPerFrame = 32
+
+    public static func alignedFileChunkSize(blocksPerFrame: Int) -> Int {
+        let clamped = max(1, min(128, blocksPerFrame))
+        let payloadPerBlock = OTIFrame.maxBlockPayload - fileDataHeaderSize // 65,479 bytes; matches Windows 128-block 8,381,312 B chunks
+        if clamped == 1 {
+            return min(65_000, payloadPerBlock)
+        }
+        return clamped * payloadPerBlock
+    }
 
     public static func parseNodeInfoList(_ xml: Data) -> [OTIFileNode] {
         guard let text = String(data: xml, encoding: .utf8) else { return [] }
@@ -320,6 +331,29 @@ public enum OTIFileTransfer {
         public var message: String
     }
 
+    public struct TransferStatusNotice: Equatable {
+        public var command: UInt8
+        public var targetID: UInt32
+        public var errorCode: UInt32
+        public var message: String
+    }
+
+    private static func decodeErrStrMessage(_ bytes: [UInt8], from offset: Int) -> String {
+        let sig = Array("ErrStr".utf8)
+        if bytes.count >= offset + 10,
+           Array(bytes[offset..<(offset + 6)]) == sig,
+           let msgLen = u32le(bytes, offset + 6) {
+            let start = offset + 10
+            let take = min(Int(msgLen), max(0, bytes.count - start))
+            let body = [UInt8](bytes[start..<(start + take)])
+            let end = utf16Terminator(body, from: 0, to: body.count)
+            return String(data: Data(body[0..<end]), encoding: .utf16LittleEndian) ?? ""
+        }
+        guard offset < bytes.count else { return "" }
+        return String(decoding: bytes[offset...], as: UTF8.self)
+            .trimmingCharacters(in: .controlCharacters)
+    }
+
     /// Decodes a `0xa9` file transfer error frame:
     /// `a9 | u32LE multiSessionID | u32LE errorCode | u32LE fileID | "ErrStr" | u32LE byteLen | UTF-16LE message`.
     public static func parseErrorResponse(_ payload: Data) -> ErrorResponse? {
@@ -328,20 +362,19 @@ public enum OTIFileTransfer {
               let session = u32le(bytes, 1),
               let code = u32le(bytes, 5),
               let fileID = u32le(bytes, 9) else { return nil }
-        var message = ""
-        let sig = Array("ErrStr".utf8)
-        if bytes.count >= 23, Array(bytes[13..<19]) == sig,
-           let msgLen = u32le(bytes, 19) {
-            let start = 23
-            let take = min(Int(msgLen), max(0, bytes.count - start))
-            let body = [UInt8](bytes[start..<(start + take)])
-            let end = utf16Terminator(body, from: 0, to: body.count)
-            message = String(data: Data(body[0..<end]), encoding: .utf16LittleEndian) ?? ""
-        } else {
-            message = String(decoding: bytes[13...], as: UTF8.self)
-                .trimmingCharacters(in: .controlCharacters)
-        }
+        let message = decodeErrStrMessage(bytes, from: 13)
         return ErrorResponse(multiSessionID: session, errorCode: code, fileID: fileID, message: message)
+    }
+
+    /// Decodes a Windows downlink `0x11` (session status/cancel) or `0x0f` (file error) frame:
+    /// `cmd | u32LE targetID | u32LE errorCode | "ErrStr" | u32LE byteLen | UTF-16LE message`.
+    public static func parseTransferStatusNotice(_ payload: Data) -> TransferStatusNotice? {
+        let bytes = [UInt8](payload)
+        guard bytes.count >= 9, bytes[0] == 0x11 || bytes[0] == 0x0f,
+              let targetID = u32le(bytes, 1),
+              let errorCode = u32le(bytes, 5) else { return nil }
+        let message = decodeErrStrMessage(bytes, from: 9)
+        return TransferStatusNotice(command: bytes[0], targetID: targetID, errorCode: errorCode, message: message)
     }
 
     private static func appendU16BE(_ out: inout Data, _ value: UInt16) {

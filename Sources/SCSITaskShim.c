@@ -32,6 +32,7 @@ struct oti_usb {
     IOCFPlugInInterface **plugin;
     SCSITaskDeviceInterface **dev;
     SCSITaskInterface **task;
+    uint8_t *tx_buf64k;
     bool has_exclusive;
     uint8_t function_type;
     int last_kr;
@@ -41,6 +42,15 @@ struct oti_usb {
 };
 
 static pthread_mutex_t oti_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool oti_verbose_scsi_logging(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KMLINK_SCSI_VERBOSE");
+        cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
 
 static void oti_scsi_log(const char *fmt, ...) {
     const char *path = "/tmp/kmlink-scsi.log";
@@ -297,6 +307,19 @@ oti_usb_t *oti_usb_open(int *err_out) {
         return NULL;
     }
 
+    h->tx_buf64k = (uint8_t *)malloc(65536);
+    if (!h->tx_buf64k) {
+        (*dev)->ReleaseExclusiveAccess(dev);
+        (*dev)->Release(dev);
+        (*plugin)->Stop(plugin);
+        (*plugin)->Release(plugin);
+        IOObjectRelease(svc);
+        dlclose(dl_handle);
+        free(h);
+        if (err_out) *err_out = (int)kIOReturnNoMemory;
+        return NULL;
+    }
+
     h->dl_handle = dl_handle;
     h->service = svc;
     h->plugin = plugin;
@@ -310,6 +333,10 @@ oti_usb_t *oti_usb_open(int *err_out) {
 void oti_usb_close(oti_usb_t *h) {
     if (!h) return;
     oti_scsi_log("close svc=0x%x", (unsigned int)h->service);
+    if (h->tx_buf64k) {
+        free(h->tx_buf64k);
+        h->tx_buf64k = NULL;
+    }
     if (h->task) {
         (*h->task)->Release(h->task);
         h->task = NULL;
@@ -429,8 +456,33 @@ int oti_usb_exec(oti_usb_t *h,
 
     bool is_poll = (cdb[0] == 0xD8 && cdb[2] == 0x03);
     bool is_hid = (cdb[0] == 0xD9 && (cdb[1] == 0x33 || cdb[1] == 0x34 || cdb[1] == 0x36));
-    bool is_interesting_poll = is_poll && (cdb[4] != 0 || ((const uint8_t *)buf)[0] != 0x07 || rc != 0);
-    if ((!is_poll || is_interesting_poll) && (!is_hid || rc != 0)) {
+    bool should_log = (rc != 0) || oti_verbose_scsi_logging();
+    if (!should_log) {
+        if (is_hid) {
+            should_log = false;
+        } else if (is_poll) {
+            uint8_t st0 = (buf && len >= 1) ? ((const uint8_t *)buf)[0] : 0;
+            should_log = (st0 != 0x07);
+        } else if (cdb[0] == 0xD9 && (cdb[1] == 0x2A || cdb[1] == 0x28) && buf && len >= 0x15) {
+            const uint8_t *b = (const uint8_t *)buf;
+            uint32_t frag_idx = (uint32_t)b[8] | ((uint32_t)b[9] << 8)
+                              | ((uint32_t)b[10] << 16) | ((uint32_t)b[11] << 24);
+            uint32_t total_frags = (uint32_t)b[12] | ((uint32_t)b[13] << 8)
+                                 | ((uint32_t)b[14] << 16) | ((uint32_t)b[15] << 24);
+            if (total_frags == 0 && b[0x14] == 0) {
+                should_log = false;
+            } else if (total_frags > 1 && frag_idx > 0) {
+                should_log = false;
+            } else if (cdb[1] == 0x28 && b[0x14] == 0) {
+                should_log = false;
+            } else {
+                should_log = true;
+            }
+        } else {
+            should_log = true;
+        }
+    }
+    if (should_log) {
         char sense_hex[40];
         oti_format_hex(h->last_sense, 18, sense_hex, sizeof(sense_hex));
         if (cdb[0] == 0xD9 && cdb[1] == 0x2A && buf && len >= 0x19) {
@@ -575,11 +627,16 @@ int oti_usb_send_raw_block64k(oti_usb_t *h, const uint8_t frame[65536]) {
     const uint8_t cdb_put[16] = {
         0xD9, 0x2A, 0xFF, 0,0,0,0,0,0,0,0,0,0,0, 0x4F, 0x54
     };
-    uint8_t *tx_buf = (uint8_t *)malloc(65536);
-    if (!tx_buf) return (int)kIOReturnNoMemory;
+    uint8_t *tx_buf = h->tx_buf64k;
+    bool allocated = false;
+    if (!tx_buf) {
+        tx_buf = (uint8_t *)malloc(65536);
+        if (!tx_buf) return (int)kIOReturnNoMemory;
+        allocated = true;
+    }
     memcpy(tx_buf, frame, 65536);
     int r = oti_usb_exec(h, cdb_put, tx_buf, 65536, 1, 2000, NULL, NULL, NULL);
-    free(tx_buf);
+    if (allocated) free(tx_buf);
     return r;
 }
 

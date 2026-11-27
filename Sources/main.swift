@@ -3,16 +3,26 @@ import Foundation
 
 // MARK: - Self-test (--selftest)
 
-private final class MockOTITransport: OTIHIDTransport {
+private final class MockOTITransport: OTIHIDTransport, OTIMultiBlockTransport {
     private let lock = NSLock()
     var incoming: [Data] = []
     var sent: [Data] = []
+    var sentBlockBursts: [[Data]] = []
     var sentHID: [(kind: UInt8, data12: [UInt8])] = []
     var hidMouseUsesRelativeReports: Bool = true
     var failNextSendCount: Int = 0
     var forcedSendError: Error?
 
     func send(frame: Data) throws {
+        try sendBlocks([frame])
+    }
+
+    func sendBlocks(_ blocks: [Data]) throws {
+        try sendBlocks(blocks, maxAttempts: 4)
+    }
+
+    func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws {
+        _ = maxAttempts
         lock.lock()
         if let err = forcedSendError {
             lock.unlock()
@@ -23,7 +33,8 @@ private final class MockOTITransport: OTIHIDTransport {
             lock.unlock()
             throw NSError(domain: "KMLinkMock", code: 4, userInfo: [NSLocalizedDescriptionKey: "simulated bridge busy"])
         }
-        sent.append(frame)
+        sentBlockBursts.append(blocks)
+        sent.append(contentsOf: blocks)
         lock.unlock()
     }
 
@@ -37,6 +48,29 @@ private final class MockOTITransport: OTIHIDTransport {
         lock.lock()
         sentHID.append((kind: kind, data12: data12))
         lock.unlock()
+    }
+}
+
+private func decodeSentFrames(_ blocks: [Data]) -> [OTIFrame] {
+    var asm = OTIBlockAssembler()
+    var frames: [OTIFrame] = []
+    for block in blocks {
+        if let assembled = asm.feed([UInt8](block)),
+           let frame = OTIFrame.decode(assembled) {
+            frames.append(frame)
+        }
+    }
+    return frames
+}
+
+private func drainOutgoing(_ link: USBLink, maxSteps: Int = 500) throws {
+    var steps = 0
+    while link.hasPendingOutgoingTransfer {
+        steps += 1
+        if steps > maxSteps {
+            throw NSError(domain: "KMLinkSelfTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "drainOutgoing exceeded \(maxSteps) steps"])
+        }
+        _ = try link.stepOutgoingTransfer()
     }
 }
 
@@ -233,6 +267,7 @@ private func runSelfTest() -> Int32 {
             OTIFrame(sequence: 14, payloadType: 0x10, payload: dlPayload).transferData()
         ]
         try link.pump()
+        try drainOutgoing(link)
 
         try assertTrue(gotClip == "hello-usb", "USBLink clipboard callback")
         try assertTrue(gotSwitch == moveOut, "USBLink switch callback")
@@ -364,8 +399,12 @@ private func runSelfTest() -> Int32 {
         try assertTrue(txBlocks.count == 4, "200 KB frame should split into 4 blocks, got \(txBlocks.count)")
         for (idx, blk) in txBlocks.enumerated() {
             try assertTrue(blk.count == OTIFrame.frameSize, "Block \(idx) must be 64 KB")
+            let blkSeq = UInt32(blk[0]) | (UInt32(blk[1]) << 8) | (UInt32(blk[2]) << 16) | (UInt32(blk[3]) << 24)
+            let msgSeq = UInt32(blk[4]) | (UInt32(blk[5]) << 8) | (UInt32(blk[6]) << 16) | (UInt32(blk[7]) << 24)
             let fragIdx = UInt32(blk[8]) | (UInt32(blk[9]) << 8) | (UInt32(blk[10]) << 16) | (UInt32(blk[11]) << 24)
             let fragTotal = UInt32(blk[12]) | (UInt32(blk[13]) << 8) | (UInt32(blk[14]) << 16) | (UInt32(blk[15]) << 24)
+            try assertTrue(blkSeq == UInt32(0x01020304 + idx) && msgSeq == 0x01020304,
+                           "Block \(idx) w[0]/w[1] sequence header mismatch")
             try assertTrue(fragIdx == UInt32(idx) && fragTotal == 4, "Block \(idx) fragment header mismatch")
         }
         var assembler = OTIBlockAssembler()
@@ -501,9 +540,18 @@ private func runSelfTest() -> Int32 {
         winDlReq.append(UInt8(macReqPathBytes.count & 0xFF))
         winDlReq.append(UInt8(macReqPathBytes.count >> 8))
         winDlReq.append(macReqPathBytes)
+        biMock.sentBlockBursts.removeAll()
         biMock.incoming = [OTIFrame(sequence: 3, payloadType: 0x10, payload: winDlReq).transferData()]
         try biLink.pump()
-        let macToWinTx = biMock.sent.compactMap { OTIFrame.decode($0) }
+        try drainOutgoing(biLink)
+        let macToWinBlocks = biMock.sentBlockBursts.flatMap { $0 }
+        let macToWinBlockSeqs = macToWinBlocks.map { blk -> UInt32 in
+            UInt32(blk[0]) | (UInt32(blk[1]) << 8) | (UInt32(blk[2]) << 16) | (UInt32(blk[3]) << 24)
+        }
+        try assertTrue(macToWinBlockSeqs.count >= 5 &&
+                       zip(macToWinBlockSeqs, macToWinBlockSeqs.dropFirst()).allSatisfy { $0.1 == $0.0 &+ 1 },
+                       "Mac->Win OTISession w[0] must advance +1 per 64 KB block across 0xA1/0xA3(2 blocks)/0x37/0xA7")
+        let macToWinTx = decodeSentFrames(biMock.sent)
         let reassembledSent = macToWinTx
             .filter { $0.payloadType == 0xA3 }
             .compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }
@@ -511,6 +559,7 @@ private func runSelfTest() -> Int32 {
         try assertTrue(biSentPath == localSendFile.path && biSentBytes == UInt64(localSendData.count), "Mac->Win onFileSent stats")
         try assertTrue(reassembledSent == localSendData, "Mac->Win streamed 0xA3 chunks match exact 70 KB bytes")
         try assertTrue(macToWinTx.last?.payloadType == 0xA7, "Mac->Win ends with 0xA7")
+        try assertTrue(biMock.sentBlockBursts.contains(where: { $0.count == 2 }), "70 KB 0xA3 sends in 2-block multi-block burst")
 
         // 11b. Win -> Mac large Chinese file via CB_Format_File -> TX 0x10 -> RX reassembled 0x3a + 0xA7
         biMock.sent.removeAll()
@@ -845,6 +894,264 @@ private func runSelfTest() -> Int32 {
         try assertTrue(parsedPref?.switchMode == 0 && parsedPref?.clipOption == 1 && parsedPref?.blocking == 0,
                        "parsePeerKMPreference decodes KMSwitchMode/ClipboardShareOption/BlockingBridge")
         print("PASS: Disconnect / peer-offline guards & preference parser")
+
+        // 16. Multi-block 0xA3 encode -> OTIBlockAssembler -> decode round-trip (16 / 32 / 128 blocks)
+        try assertTrue(OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: 128) == 8_381_312,
+                       "alignedFileChunkSize(128) must match Windows 8,381,312 B (128 * 65,479)")
+        for blocksPerFrame in [16, 32, 128] {
+            let chunkBytesLen = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: blocksPerFrame)
+            try assertTrue(chunkBytesLen < 0x800000, "alignedFileChunkSize(\(blocksPerFrame)) must stay under 8 MB")
+            var payloadData = Data(count: chunkBytesLen)
+            for i in 0..<chunkBytesLen {
+                let mod = i % OTIFrame.maxBlockPayload
+                if mod < 16 || mod > OTIFrame.maxBlockPayload - 16 {
+                    payloadData[i] = 0x00
+                } else {
+                    payloadData[i] = UInt8((i * 17 + blocksPerFrame) & 0xFF)
+                }
+            }
+            let a3Payload = OTIFileTransfer.encodeFileData(
+                sessionFileID: 0x12345678,
+                totalCount: 1,
+                currentCountIndex: 1,
+                data: payloadData)
+            let blocks = OTIFrame(sequence: UInt32(blocksPerFrame), payloadType: 0xA3, payload: a3Payload).encodedBlocks()
+            try assertTrue(blocks.count == blocksPerFrame,
+                           "Expected exactly \(blocksPerFrame) blocks for aligned chunk, got \(blocks.count)")
+            for (idx, blk) in blocks.enumerated() {
+                let w0 = UInt32(blk[0]) | (UInt32(blk[1]) << 8) | (UInt32(blk[2]) << 16) | (UInt32(blk[3]) << 24)
+                try assertTrue(w0 == UInt32(blocksPerFrame + idx),
+                               "Multi-block 0xA3 block \(idx) w[0] mismatch: expected \(blocksPerFrame + idx), got \(w0)")
+                try assertTrue(blk[0..<20] == blk[OTIFrame.mirrorOffset..<(OTIFrame.mirrorOffset + 20)],
+                               "Multi-block 0xA3 block \(idx) 0xFFEC mirror mismatch")
+            }
+            let decoded = decodeSentFrames(blocks)
+            try assertTrue(decoded.count == 1 && decoded[0].payloadType == 0xA3, "Multi-block 0xA3 reassemble")
+            let parsed = OTIFileTransfer.parseFileData(decoded[0].payload)
+            try assertTrue(parsed?.sessionFileID == 0x12345678 && parsed?.data == payloadData && parsed?.truncated == false,
+                           "Multi-block 0xA3 (\(blocksPerFrame) blocks) exact byte match")
+        }
+        print("PASS: Multi-block 0xA3 encode/reassemble round-trip (16/32/128 blocks)")
+
+        // Helper to build a 0x10 download request targeting a Mac file
+        func makeWinDownloadRequest(sessionID: UInt32, fileID: UInt32, path: String) -> Data {
+            let pathBytes = ("/" + path).data(using: .utf16LittleEndian)!
+            var req = Data([0x10])
+            for v in [sessionID, 1 as UInt32] {
+                if v == 1 {
+                    req.append(contentsOf: [0x01, 0x00])
+                } else {
+                    var le = v.littleEndian
+                    withUnsafeBytes(of: &le) { req.append(contentsOf: $0) }
+                }
+            }
+            var fidLE = fileID.littleEndian
+            withUnsafeBytes(of: &fidLE) { req.append(contentsOf: $0) }
+            req.append(UInt8(pathBytes.count & 0xFF))
+            req.append(UInt8(pathBytes.count >> 8))
+            req.append(pathBytes)
+            return req
+        }
+
+        // 17. Non-blocking OutgoingTransfer interleaving with Cmd_Notify_KM_Switch_To_Remote
+        let bigSendFile = biDirTmpDir.appendingPathComponent("interleave-test.bin")
+        var bigSendData = Data(count: 300_000)
+        for i in 0..<bigSendData.count { bigSendData[i] = UInt8((i * 7 + 9) & 0xFF) }
+        try bigSendData.write(to: bigSendFile)
+
+        let ilMock = MockOTITransport()
+        let ilLink = USBLink(transport: ilMock)
+        ilLink.outgoingBlocksPerFrame = 1
+        ilLink.outgoingRetryDelayScale = 0
+        ilLink.stageFiles([bigSendFile])
+        var ilSwitchHandledAtSentCount: Int?
+        var ilSentSize: UInt64 = 0
+        ilLink.onKMSwitchToLocal = { _ in
+            ilSwitchHandledAtSentCount = ilMock.sent.count
+        }
+        ilLink.onFileSent = { _, sz in ilSentSize = sz }
+        try ilLink.start()
+        ilMock.sent.removeAll()
+        ilMock.sentBlockBursts.removeAll()
+
+        let ilReq = makeWinDownloadRequest(sessionID: 0x01020304, fileID: 0x05060708, path: bigSendFile.path)
+        ilMock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10, payload: ilReq).transferData()]
+        try ilLink.pump()
+        try assertTrue(ilLink.hasPendingOutgoingTransfer && ilMock.sent.isEmpty,
+                       "0x10 enqueues OutgoingTransfer without blocking pump()")
+        // Step 1: 0xA1 download ack
+        let ilStep1 = try ilLink.stepOutgoingTransfer()
+        try assertTrue(ilStep1, "Step 1 sends 0xA1 ack")
+        // Step 2: first 0xA3 chunk (65 KB)
+        let ilStep2 = try ilLink.stepOutgoingTransfer()
+        try assertTrue(ilStep2, "Step 2 sends chunk 1/5")
+
+        // Peer moves mouse back to Mac mid-transfer
+        ilMock.incoming = [OTIFrame(sequence: 2, payloadType: 0x39, payload: Data(switchXML.utf8)).transferData()]
+        try ilLink.pump()
+        try assertTrue(ilSwitchHandledAtSentCount != nil, "KM switch handled immediately between chunks")
+        let ackBetweenChunks = decodeSentFrames(ilMock.sent).contains {
+            $0.payloadType == 0x39 && OTIBridge.command(from: $0.payload) == OTIBridge.switchAcknowledge
+        }
+        try assertTrue(ackBetweenChunks, "Cmd_Get_KM_Switch_Acknowlege sent before remaining chunks")
+
+        try drainOutgoing(ilLink)
+        let ilFrames = decodeSentFrames(ilMock.sent)
+        let ilBytes = ilFrames
+            .filter { $0.payloadType == 0xA3 }
+            .compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }
+            .reduce(Data(), +)
+        try assertTrue(ilSentSize == UInt64(bigSendData.count) && ilBytes == bigSendData,
+                       "Interleaved file transfer completes with exact bytes")
+        try assertTrue(ilFrames.last?.payloadType == 0xA7, "Interleaved transfer ends with 0xA7")
+        print("PASS: Non-blocking OutgoingTransfer interleaving with KM switch")
+
+        // 18. Transient chunk writeFailed retry + adaptive burst step-down
+        let retryFile = biDirTmpDir.appendingPathComponent("retry-adaptive.bin")
+        var retryData = Data(count: 1_200_000)
+        for i in 0..<retryData.count { retryData[i] = UInt8((i * 19 + 3) & 0xFF) }
+        try retryData.write(to: retryFile)
+
+        // 18a: Mid-file chunk failure retries with strictly increasing sequence
+        let rtMock = MockOTITransport()
+        let rtLink = USBLink(transport: rtMock)
+        rtLink.outgoingBlocksPerFrame = 8
+        rtLink.outgoingRetryDelayScale = 0
+        rtLink.stageFiles([retryFile])
+        var rtSent: UInt64 = 0
+        var rtErrors: [String] = []
+        rtLink.onFileSent = { _, sz in rtSent = sz }
+        rtLink.onFileError = { rtErrors.append($0) }
+        try rtLink.start()
+        rtMock.sent.removeAll()
+        rtMock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10,
+                                    payload: makeWinDownloadRequest(sessionID: 0x21, fileID: 0x22, path: retryFile.path)).transferData()]
+        try rtLink.pump()
+        let rtStep1 = try rtLink.stepOutgoingTransfer()
+        try assertTrue(rtStep1, "18a ack")
+        let rtStep2 = try rtLink.stepOutgoingTransfer()
+        try assertTrue(rtStep2, "18a chunk 1 succeeds")
+        rtMock.failNextSendCount = 2
+        try drainOutgoing(rtLink)
+        let rtFrames = decodeSentFrames(rtMock.sent)
+        let rtA3 = rtFrames.filter { $0.payloadType == 0xA3 }
+        let rtBytes = rtA3.compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }.reduce(Data(), +)
+        let rtSeqs = rtFrames.map(\.sequence)
+        let rtBlockSeqs = rtMock.sent.map { blk -> UInt32 in
+            UInt32(blk[0]) | (UInt32(blk[1]) << 8) | (UInt32(blk[2]) << 16) | (UInt32(blk[3]) << 24)
+        }
+        try assertTrue(rtSent == UInt64(retryData.count) && rtErrors.isEmpty && rtBytes == retryData,
+                       "18a mid-file transient retry preserves exact bytes")
+        try assertTrue(zip(rtSeqs, rtSeqs.dropFirst()).allSatisfy { $0 < $1 },
+                       "18a retried frames use strictly increasing sequence")
+        try assertTrue(!rtBlockSeqs.isEmpty && zip(rtBlockSeqs, rtBlockSeqs.dropFirst()).allSatisfy { $0 < $1 },
+                       "18a retried frames use strictly increasing per-block w[0] sequence")
+        try assertTrue(rtFrames.last?.payloadType == 0xA7, "18a finishes with 0xA7")
+
+        // 18b: Pre-first-chunk failure steps burst down 32 -> 16 and re-splits cleanly
+        let adMock = MockOTITransport()
+        let adLink = USBLink(transport: adMock)
+        adLink.outgoingBlocksPerFrame = 32
+        adLink.outgoingRetryDelayScale = 0
+        adLink.stageFiles([retryFile])
+        var adSent: UInt64 = 0
+        var adLogs: [String] = []
+        adLink.onFileSent = { _, sz in adSent = sz }
+        adLink.onLog = { adLogs.append($0) }
+        try adLink.start()
+        adMock.sent.removeAll()
+        adMock.sentBlockBursts.removeAll()
+        adMock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10,
+                                    payload: makeWinDownloadRequest(sessionID: 0x31, fileID: 0x32, path: retryFile.path)).transferData()]
+        try adLink.pump()
+        let adStep1 = try adLink.stepOutgoingTransfer()
+        try assertTrue(adStep1, "18b ack")
+        adMock.failNextSendCount = 2
+        try drainOutgoing(adLink)
+        let adFrames = decodeSentFrames(adMock.sent)
+        let adA3 = adFrames.filter { $0.payloadType == 0xA3 }
+        let adBytes = adA3.compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }.reduce(Data(), +)
+        try assertTrue(adSent == UInt64(retryData.count) && adBytes == retryData,
+                       "18b stepped-down transfer preserves exact 1.2 MB bytes")
+        try assertTrue(adA3.count == 2, "18b 1.2 MB stepped down to 16 blocks splits into 2 chunks, got \(adA3.count)")
+        try assertTrue(adLogs.contains(where: { $0.contains("stepped down to 16 block(s)") }),
+                       "18b logs adaptive step-down to 16 blocks")
+        print("PASS: Transient chunk retry & adaptive burst step-down")
+
+        // 19. Exhausted retries abort transfer cleanly WITHOUT sending 0xA7
+        let exMock = MockOTITransport()
+        let exLink = USBLink(transport: exMock)
+        exLink.outgoingBlocksPerFrame = 1
+        exLink.outgoingRetryDelayScale = 0
+        exLink.stageFiles([bigSendFile])
+        var exSentCount = 0
+        var exErrors: [String] = []
+        exLink.onFileSent = { _, _ in exSentCount += 1 }
+        exLink.onFileError = { exErrors.append($0) }
+        try exLink.start()
+        exMock.sent.removeAll()
+        exMock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10,
+                                    payload: makeWinDownloadRequest(sessionID: 0x41, fileID: 0x42, path: bigSendFile.path)).transferData()]
+        try exLink.pump()
+        let exStep1 = try exLink.stepOutgoingTransfer()
+        try assertTrue(exStep1, "19 ack")
+        exMock.forcedSendError = SCSITaskTransport.TransportError.writeFailed(2, 2, [0x70, 0x00, 0x09])
+        try drainOutgoing(exLink)
+        let exFrames = decodeSentFrames(exMock.sent)
+        try assertTrue(exSentCount == 0 && exErrors.count == 1 && !exLink.hasPendingOutgoingTransfer,
+                       "Exhausted retries abort and report error")
+        try assertTrue(!exFrames.contains(where: { $0.payloadType == 0xA7 }),
+                       "Exhausted retries must NOT send 0xA7 DownloadFinish")
+        print("PASS: Exhausted retry aborts without sending 0xA7")
+
+        // 20. Windows 0x11 / 0x0f transfer notice parsing & mid-transfer abort
+        let raw11Bytes: [UInt8] = [
+            0x11, 0x53, 0xb4, 0x02, 0x0d, 0x00, 0x00, 0x00, 0x00,
+            0x45, 0x72, 0x72, 0x53, 0x74, 0x72, 0x10, 0x00, 0x00, 0x00,
+            0x4e, 0x00, 0x6f, 0x00, 0x20, 0x00, 0x65, 0x00, 0x72, 0x00, 0x72, 0x00, 0x6f, 0x00, 0x72, 0x00
+        ]
+        let parsed11 = OTIFileTransfer.parseTransferStatusNotice(Data(raw11Bytes))
+        try assertTrue(parsed11 == OTIFileTransfer.TransferStatusNotice(
+            command: 0x11, targetID: 0x0d02b453, errorCode: 0, message: "No error"),
+            "0x11 TransferStatusNotice parse")
+
+        var raw0f = Data([0x0f, 0x54, 0xb4, 0x02, 0x0d, 0x02, 0x00, 0x00, 0x00])
+        raw0f.append(Data("ErrStr".utf8))
+        let msg0f = "No such file or directory".data(using: .utf16LittleEndian)!
+        raw0f.append(Data([UInt8(msg0f.count & 0xFF), 0x00, 0x00, 0x00]))
+        raw0f.append(msg0f)
+        let parsed0f = OTIFileTransfer.parseTransferStatusNotice(raw0f)
+        try assertTrue(parsed0f == OTIFileTransfer.TransferStatusNotice(
+            command: 0x0f, targetID: 0x0d02b454, errorCode: 2, message: "No such file or directory"),
+            "0x0f TransferStatusNotice parse")
+
+        for (label, noticeFrame) in [
+            ("0x11", OTIFrame(sequence: 50, payloadType: 0x11, payload: Data(raw11Bytes)).transferData()),
+            ("0x0f", OTIFrame(sequence: 51, payloadType: 0x0f, payload: raw0f).transferData())
+        ] {
+            let abortMock = MockOTITransport()
+            let abortLink = USBLink(transport: abortMock)
+            abortLink.outgoingBlocksPerFrame = 1
+            abortLink.stageFiles([bigSendFile])
+            var abortErrors: [String] = []
+            abortLink.onFileError = { abortErrors.append($0) }
+            try abortLink.start()
+            abortMock.sent.removeAll()
+            let reqAbort = makeWinDownloadRequest(sessionID: 0x0d02b453, fileID: 0x0d02b454, path: bigSendFile.path)
+            abortMock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10, payload: reqAbort).transferData()]
+            try abortLink.pump()
+            let abortStep1 = try abortLink.stepOutgoingTransfer()
+            try assertTrue(abortStep1, "\(label) ack")
+            let abortStep2 = try abortLink.stepOutgoingTransfer()
+            try assertTrue(abortStep2, "\(label) chunk 1")
+            let sentCountBeforeNotice = abortMock.sent.count
+            abortMock.incoming = [noticeFrame]
+            try abortLink.pump()
+            try assertTrue(!abortLink.hasPendingOutgoingTransfer, "\(label) immediately cancels active outgoing transfer")
+            try assertTrue(abortMock.sent.count == sentCountBeforeNotice && abortErrors.count == 1,
+                           "\(label) emits error without sending further 0xA3 or 0xA7")
+        }
+        print("PASS: Windows 0x11 / 0x0f transfer notice parsing & mid-transfer abort")
 
         print("ALL SELFTESTS PASSED")
         return 0

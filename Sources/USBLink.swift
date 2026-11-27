@@ -24,9 +24,16 @@ public final class USBLink {
     public var onKMRemoteEnded: ((KMSwitchMoveInInfo?) -> Void)?
     public var onRemoteScreenInfo: ((Int, Int) -> Void)?
     public var onFileSent: ((String, UInt64) -> Void)?
+    public var onFileProgress: ((String, UInt64, UInt64, Double) -> Void)?
     public var onFileError: ((String) -> Void)?
     public var onDragHandoffCompleted: (() -> Void)?
     public var onLog: ((String) -> Void)?
+
+    public var outgoingBlocksPerFrame: Int
+    public var outgoingRetryDelayScale: Double = 1.0
+    public var hasQueuedRx: Bool { scsiTransport?.hasQueuedRx ?? false }
+    public var hasPendingOutgoingTransfer: Bool { !outgoingTransfers.isEmpty }
+    public var nextOutgoingTransferAttemptAt: Date? { outgoingTransfers.first?.nextAttemptAt }
 
     public var stagedFiles: [URL] = []
     private var dragFiles: [URL] = []
@@ -55,6 +62,43 @@ public final class USBLink {
     private var incomingFiles: [UInt32: IncomingFile] = [:]
     private var requestedNodes: [UInt32: OTIFileNode] = [:]
     private var failedFileIDs: Set<UInt32> = []
+    private var outgoingTransfers: [OutgoingTransfer] = []
+    private static let outgoingChunkBackoffs: [TimeInterval] = [0.12, 0.25, 0.45, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private struct OutgoingTransfer {
+        enum Phase {
+            case sendAck
+            case openNextFile
+            case sendFileChunk
+            case sendFileAttr
+            case sendFinish
+        }
+
+        let multiSessionID: UInt32
+        let files: [OTIFileTransfer.DownloadFile]
+        let allowedPaths: Set<String>
+        var blocksPerFrame: Int
+        var phase: Phase = .sendAck
+        var fileIndex: Int = 0
+        var failedAnyFile: Bool = false
+
+        var handle: FileHandle?
+        var filePath: String = ""
+        var fileSize: UInt64 = 0
+        var createdAt: Date = Date()
+        var modifiedAt: Date = Date()
+        var chunkSize: Int = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: OTIFileTransfer.defaultOutgoingBlocksPerFrame)
+        var totalChunks: UInt32 = 1
+        var nextChunkIndex: UInt32 = 1
+        var sentBytes: UInt64 = 0
+        var sentAnyChunkForCurrentFile: Bool = false
+        var pendingChunkData: Data?
+        var startedAt: Date = Date()
+        var lastProgressReportAt: Date = .distantPast
+
+        var retryCount: Int = 0
+        var nextAttemptAt: Date = .distantPast
+    }
     /// The original daemon numbers the files it asks for with small sequential
     /// ids (0x65, 0x66, …) and echoes the same value as the session; the peer
     /// answers "No such process" for anything else.
@@ -115,6 +159,12 @@ public final class USBLink {
         self.scsiTransport = transport as? SCSITaskTransport
         self.hidTransport = transport as? OTIHIDTransport
         self.session = OTISession(transport: transport)
+        if let envBlocks = ProcessInfo.processInfo.environment["KMLINK_TX_BLOCKS"],
+           let parsed = Int(envBlocks) {
+            self.outgoingBlocksPerFrame = max(1, min(128, parsed))
+        } else {
+            self.outgoingBlocksPerFrame = OTIFileTransfer.defaultOutgoingBlocksPerFrame
+        }
         let rawHost = ProcessInfo.processInfo.hostName
         let trimmed = rawHost.hasSuffix(".local") ? String(rawHost.dropLast(6)) : rawHost
         self.localHostName = trimmed.isEmpty ? "Mac" : trimmed
@@ -169,6 +219,7 @@ public final class USBLink {
     }
 
     public func stop() {
+        clearAllOutgoingTransfers(errorReason: nil)
         clearPendingSwitch()
         peerHandlesSwitchAck = false
         handshakeNextStep = 8
@@ -739,6 +790,7 @@ public final class USBLink {
                 continue
             }
             if frame.payloadType == 0x02 {
+                clearAllOutgoingTransfers(errorReason: "peer logged out")
                 clearPendingSwitch()
                 peerHandlesSwitchAck = false
                 loggedOutByPeer = true
@@ -779,16 +831,12 @@ public final class USBLink {
             }
             if frame.payloadType == 0x10,
                let request = OTIFileTransfer.parseDownloadRequest(frame.payload) {
-                var allowedPaths = allowedDownloadPaths
-                for url in stagedFiles { allowedPaths.insert(url.standardizedFileURL.path) }
-                try session.fulfillDownloadRequest(
-                    request,
-                    validatePath: { path in
-                        let std = URL(fileURLWithPath: path).standardizedFileURL.path
-                        return path.hasPrefix("/Users/") || allowedPaths.contains(std)
-                    },
-                    onSent: onFileSent,
-                    onError: onFileError)
+                enqueueOutgoingTransfer(request)
+                continue
+            }
+            if (frame.payloadType == 0x11 || frame.payloadType == 0x0f),
+               let notice = OTIFileTransfer.parseTransferStatusNotice(frame.payload) {
+                handleOutgoingTransferStatusNotice(notice)
                 continue
             }
 
@@ -1059,9 +1107,339 @@ public final class USBLink {
 
     private func handleRequestError(_ err: OTIFileTransfer.ErrorResponse) {
         let fileID = err.fileID
+        if requestedNodes[fileID] == nil,
+           let matchIndex = outgoingTransfers.firstIndex(where: { $0.multiSessionID == err.multiSessionID }) {
+            let reason = err.message.isEmpty
+                ? "peer error (cmd=0xa9, code=0x\(String(format: "%x", err.errorCode)))"
+                : "peer error (cmd=0xa9, code=0x\(String(format: "%x", err.errorCode))): \(err.message)"
+            abortOutgoingTransfer(at: matchIndex, reason: reason)
+            return
+        }
         failedFileIDs.insert(fileID)
         let path = requestedNodes[fileID]?.path ?? "fileID=\(fileID)"
         onLog?("File RX: peer error for \(path) (code=0x\(String(format: "%x", err.errorCode)): \(err.message))")
+    }
+
+    // MARK: - Sending files (non-blocking state machine)
+
+    private func enqueueOutgoingTransfer(_ request: OTIFileTransfer.DownloadRequest) {
+        var allowedPaths = allowedDownloadPaths
+        for url in stagedFiles { allowedPaths.insert(url.standardizedFileURL.path) }
+        let burst = max(1, min(128, outgoingBlocksPerFrame))
+        let transfer = OutgoingTransfer(
+            multiSessionID: request.multiSessionID,
+            files: request.files,
+            allowedPaths: allowedPaths,
+            blocksPerFrame: burst)
+        outgoingTransfers.append(transfer)
+        onLog?("USB file TX queued: session=\(request.multiSessionID) files=\(request.files.count) burst=\(burst) block(s)")
+    }
+
+    private func clearAllOutgoingTransfers(errorReason: String?) {
+        while !outgoingTransfers.isEmpty {
+            abortOutgoingTransfer(at: 0, reason: errorReason)
+        }
+    }
+
+    private func abortOutgoingTransfer(at index: Int, reason: String?) {
+        guard outgoingTransfers.indices.contains(index) else { return }
+        var tx = outgoingTransfers.remove(at: index)
+        try? tx.handle?.close()
+        tx.handle = nil
+        if let reason, !reason.isEmpty {
+            let prefix = tx.filePath.isEmpty ? "" : "\(tx.filePath): "
+            onFileError?("\(prefix)\(reason)")
+        }
+    }
+
+    private func handleOutgoingTransferStatusNotice(_ notice: OTIFileTransfer.TransferStatusNotice) {
+        let cmdHex = String(format: "%02x", notice.command)
+        onLog?("USB RX: transfer notice cmd=0x\(cmdHex) id=\(notice.targetID) code=\(notice.errorCode) msg=\(notice.message)")
+        let matchIndex = outgoingTransfers.firstIndex { tx in
+            if notice.command == 0x11 {
+                return tx.multiSessionID == notice.targetID
+            }
+            return tx.files.contains { $0.fileID == notice.targetID }
+        }
+        guard let idx = matchIndex else { return }
+        let reason = notice.message.isEmpty
+            ? "aborted by peer (cmd=0x\(cmdHex), code=\(notice.errorCode))"
+            : "aborted by peer (cmd=0x\(cmdHex), code=\(notice.errorCode)): \(notice.message)"
+        abortOutgoingTransfer(at: idx, reason: reason)
+    }
+
+    /// Advances the active outgoing file transfer by at most one USB frame/chunk so
+    /// `pump()` can drain RX and handle KM switches between frames.
+    @discardableResult
+    public func stepOutgoingTransfer() throws -> Bool {
+        guard !outgoingTransfers.isEmpty else { return false }
+        guard state == .connected else {
+            clearAllOutgoingTransfers(errorReason: nil)
+            return false
+        }
+        guard peerOnline else {
+            clearAllOutgoingTransfers(errorReason: "peer offline")
+            return false
+        }
+        if outgoingTransfers[0].nextAttemptAt > Date() {
+            return true
+        }
+
+        var tx = outgoingTransfers[0]
+        switch tx.phase {
+        case .sendAck:
+            try stepOutgoingAck(&tx)
+        case .openNextFile:
+            try openNextOutgoingFile(&tx)
+        case .sendFileChunk:
+            try stepOutgoingChunk(&tx)
+        case .sendFileAttr:
+            try stepOutgoingAttr(&tx)
+        case .sendFinish:
+            try stepOutgoingFinish(&tx)
+        }
+        return !outgoingTransfers.isEmpty
+    }
+
+    private func stepOutgoingAck(_ tx: inout OutgoingTransfer) throws {
+        do {
+            try session.sendFrame(
+                payloadType: 0xA1,
+                payload: OTIFileTransfer.encodeDownloadAck(multiSessionID: tx.multiSessionID),
+                maxTransportAttempts: 2)
+            tx.retryCount = 0
+            tx.nextAttemptAt = .distantPast
+            tx.phase = tx.files.isEmpty ? .sendFinish : .openNextFile
+            outgoingTransfers[0] = tx
+        } catch {
+            handleOutgoingControlFailure(&tx, error: error, maxRetries: 4, label: "download ack")
+        }
+    }
+
+    private func openNextOutgoingFile(_ tx: inout OutgoingTransfer) throws {
+        while tx.fileIndex < tx.files.count {
+            let file = tx.files[tx.fileIndex]
+            let std = URL(fileURLWithPath: file.path).standardizedFileURL.path
+            let allowed = file.path.hasPrefix("/Users/") || tx.allowedPaths.contains(std)
+            guard allowed else {
+                tx.failedAnyFile = true
+                onFileError?("refused path: \(file.path)")
+                tx.fileIndex += 1
+                continue
+            }
+            do {
+                let url = URL(fileURLWithPath: file.path)
+                let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let created = (attrs[.creationDate] as? Date) ?? Date()
+                let modified = (attrs[.modificationDate] as? Date) ?? created
+                let handle = try FileHandle(forReadingFrom: url)
+
+                let burst = max(1, min(128, tx.blocksPerFrame))
+                let chunkSize = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: burst)
+                let totalChunks: UInt32 = size == 0
+                    ? 1
+                    : UInt32((size + UInt64(chunkSize) - 1) / UInt64(chunkSize))
+
+                tx.blocksPerFrame = burst
+                tx.handle = handle
+                tx.filePath = file.path
+                tx.fileSize = size
+                tx.createdAt = created
+                tx.modifiedAt = modified
+                tx.chunkSize = chunkSize
+                tx.totalChunks = totalChunks
+                tx.nextChunkIndex = 1
+                tx.sentBytes = 0
+                tx.sentAnyChunkForCurrentFile = false
+                tx.pendingChunkData = nil
+                tx.startedAt = Date()
+                tx.lastProgressReportAt = .distantPast
+                tx.retryCount = 0
+                tx.nextAttemptAt = .distantPast
+                tx.phase = .sendFileChunk
+                outgoingTransfers[0] = tx
+                try stepOutgoingChunk(&tx)
+                return
+            } catch {
+                tx.failedAnyFile = true
+                onFileError?("\(file.path): \(error)")
+                tx.fileIndex += 1
+            }
+        }
+
+        if tx.failedAnyFile {
+            abortOutgoingTransfer(at: 0, reason: nil)
+        } else {
+            tx.phase = .sendFinish
+            tx.retryCount = 0
+            tx.nextAttemptAt = .distantPast
+            outgoingTransfers[0] = tx
+            try stepOutgoingFinish(&tx)
+        }
+    }
+
+    private func stepOutgoingChunk(_ tx: inout OutgoingTransfer) throws {
+        guard tx.fileIndex < tx.files.count else {
+            abortOutgoingTransfer(at: 0, reason: nil)
+            return
+        }
+        let file = tx.files[tx.fileIndex]
+        if tx.pendingChunkData == nil {
+            if tx.fileSize == 0 {
+                tx.pendingChunkData = Data()
+            } else {
+                do {
+                    let readData = try tx.handle?.read(upToCount: tx.chunkSize) ?? Data()
+                    if readData.isEmpty {
+                        try? tx.handle?.close()
+                        tx.handle = nil
+                        if tx.sentBytes >= tx.fileSize {
+                            tx.phase = .sendFileAttr
+                            tx.retryCount = 0
+                            tx.nextAttemptAt = .distantPast
+                            outgoingTransfers[0] = tx
+                            try stepOutgoingAttr(&tx)
+                        } else {
+                            abortOutgoingTransfer(at: 0, reason: "unexpected EOF at \(tx.sentBytes)/\(tx.fileSize) bytes")
+                        }
+                        return
+                    }
+                    tx.pendingChunkData = readData
+                } catch {
+                    abortOutgoingTransfer(at: 0, reason: "read error: \(error)")
+                    return
+                }
+            }
+        }
+
+        let chunk = tx.pendingChunkData ?? Data()
+        let payload = OTIFileTransfer.encodeFileData(
+            sessionFileID: file.fileID,
+            totalCount: tx.totalChunks,
+            currentCountIndex: tx.nextChunkIndex,
+            data: chunk)
+
+        do {
+            try session.sendFrame(payloadType: 0xA3, payload: payload, maxTransportAttempts: 1)
+            tx.sentBytes += UInt64(chunk.count)
+            tx.pendingChunkData = nil
+            tx.retryCount = 0
+            tx.nextAttemptAt = .distantPast
+            tx.sentAnyChunkForCurrentFile = true
+
+            let now = Date()
+            let isFinalChunk = tx.nextChunkIndex >= tx.totalChunks
+            if isFinalChunk || now.timeIntervalSince(tx.lastProgressReportAt) >= 1.5 {
+                tx.lastProgressReportAt = now
+                let elapsed = max(0.001, now.timeIntervalSince(tx.startedAt))
+                let speedMBps = (Double(tx.sentBytes) / (1024.0 * 1024.0)) / elapsed
+                onFileProgress?(tx.filePath, tx.sentBytes, tx.fileSize, speedMBps)
+            }
+
+            tx.nextChunkIndex += 1
+            if tx.nextChunkIndex > tx.totalChunks {
+                try? tx.handle?.close()
+                tx.handle = nil
+                tx.phase = .sendFileAttr
+            }
+            outgoingTransfers[0] = tx
+        } catch {
+            if SCSITaskTransport.isPeerOfflineError(error) {
+                if case SCSITaskTransport.TransportError.writeFailed(-3, _, _) = error {
+                    setPeerOnline(false)
+                }
+                abortOutgoingTransfer(at: 0, reason: "\(error)")
+                return
+            }
+
+            tx.retryCount += 1
+            if !tx.sentAnyChunkForCurrentFile && tx.blocksPerFrame > 1 && (tx.retryCount == 2 || tx.retryCount == 4) {
+                let nextBurst: Int = tx.blocksPerFrame > 16 ? 16 : (tx.blocksPerFrame > 4 ? 4 : 1)
+                tx.blocksPerFrame = nextBurst
+                try? tx.handle?.seek(toOffset: 0)
+                tx.pendingChunkData = nil
+                tx.chunkSize = OTIFileTransfer.alignedFileChunkSize(blocksPerFrame: nextBurst)
+                tx.totalChunks = tx.fileSize == 0
+                    ? 1
+                    : UInt32((tx.fileSize + UInt64(tx.chunkSize) - 1) / UInt64(tx.chunkSize))
+                tx.nextChunkIndex = 1
+                tx.sentBytes = 0
+                onLog?("USB file TX burst stepped down to \(nextBurst) block(s) after retry \(tx.retryCount)")
+            }
+
+            if tx.retryCount <= Self.outgoingChunkBackoffs.count {
+                let delay = Self.outgoingChunkBackoffs[tx.retryCount - 1] * max(0, outgoingRetryDelayScale)
+                tx.nextAttemptAt = Date().addingTimeInterval(delay)
+                if [1, 3, 6, 8].contains(tx.retryCount) {
+                    let name = URL(fileURLWithPath: tx.filePath).lastPathComponent
+                    onLog?("USB file TX chunk \(tx.nextChunkIndex)/\(tx.totalChunks) retry \(tx.retryCount)/\(Self.outgoingChunkBackoffs.count) for \(name): \(error)")
+                }
+                outgoingTransfers[0] = tx
+            } else {
+                abortOutgoingTransfer(at: 0, reason: "\(error)")
+            }
+        }
+    }
+
+    private func stepOutgoingAttr(_ tx: inout OutgoingTransfer) throws {
+        do {
+            try session.sendFrame(
+                payloadType: 0x37,
+                payload: OTIFileTransfer.encodeFileAttributes(
+                    createdAt: tx.createdAt,
+                    modifiedAt: tx.modifiedAt,
+                    accessedAt: tx.modifiedAt),
+                maxTransportAttempts: 2)
+            onFileSent?(tx.filePath, tx.fileSize)
+            tx.fileIndex += 1
+            tx.retryCount = 0
+            tx.nextAttemptAt = .distantPast
+            tx.phase = tx.fileIndex < tx.files.count ? .openNextFile : .sendFinish
+            outgoingTransfers[0] = tx
+        } catch {
+            handleOutgoingControlFailure(&tx, error: error, maxRetries: 4, label: "file attributes")
+        }
+    }
+
+    private func stepOutgoingFinish(_ tx: inout OutgoingTransfer) throws {
+        guard !tx.failedAnyFile else {
+            abortOutgoingTransfer(at: 0, reason: nil)
+            return
+        }
+        do {
+            try session.sendFrame(
+                payloadType: 0xA7,
+                payload: OTIFileTransfer.encodeDownloadFinish(multiSessionID: tx.multiSessionID),
+                maxTransportAttempts: 2)
+            outgoingTransfers.removeFirst()
+        } catch {
+            handleOutgoingControlFailure(&tx, error: error, maxRetries: 4, label: "download finish")
+        }
+    }
+
+    private func handleOutgoingControlFailure(
+        _ tx: inout OutgoingTransfer,
+        error: Error,
+        maxRetries: Int,
+        label: String
+    ) {
+        if SCSITaskTransport.isPeerOfflineError(error) {
+            if case SCSITaskTransport.TransportError.writeFailed(-3, _, _) = error {
+                setPeerOnline(false)
+            }
+            abortOutgoingTransfer(at: 0, reason: "\(label) failed: \(error)")
+            return
+        }
+        tx.retryCount += 1
+        if tx.retryCount <= maxRetries {
+            let idx = min(tx.retryCount - 1, Self.outgoingChunkBackoffs.count - 1)
+            let delay = Self.outgoingChunkBackoffs[idx] * max(0, outgoingRetryDelayScale)
+            tx.nextAttemptAt = Date().addingTimeInterval(delay)
+            outgoingTransfers[0] = tx
+        } else {
+            abortOutgoingTransfer(at: 0, reason: "\(label) failed: \(error)")
+        }
     }
 
     private func handleIncomingFileData(_ header: OTIFileTransfer.FileDataHeader) {

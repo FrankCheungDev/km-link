@@ -141,45 +141,49 @@
 实测 Windows 端 `GO! Bridge` 发往 Mac 的 128 块分片实际使用 **`8,381,312 B = 128 × 65,479`**（即 `N × (65,496 - 17)`），令每块等效净荷按 `65,479 B` 缩放，同时使最后一个分片块留出 `17 B` 余量（刚好容纳 17B 头，绝不溢出到第 `N+1` 块）。因此单帧块数 $N > 1$ 时按下面公式对齐：
 $$\text{chunkSize} = N \times (65{,}496 - 17) = N \times 65{,}479$$
 
-| 分块方案 | 实际 `chunkSize` | 传输块结构（含 1 零伴随块） | 有效载荷率 | 估算单帧占线时间（握手 ~45ms + 3.5ms/块） | 估算吞吐 | 鼠标切屏最大等待延迟 |
+| 分块方案 | 实际 `chunkSize` | 传输块结构（含 1 零伴随块） | 有效载荷率 | 实测/估算单帧占线时间（57ms 握手 + 3.56ms/块） | 估算吞吐 | 鼠标切屏最大等待延迟 |
 |---|---|---|---|---|---|---|
-| 现状（1 块） | `65,000 B` | 1 数据 + 1 零块 | 49.6% | ~52–65 ms | ~1.0 MB/s | ~65 ms |
-| 16 块（~1 MB） | `1,047,664 B` | 16 数据 + 1 零块 | 94.1% | ~100 ms | **~10 MB/s** | ~100 ms |
-| **32 块（~2 MB，推荐默认）** | **`2,095,328 B`** | **32 数据 + 1 零块** | **97.0%** | **~155 ms** | **~13–14 MB/s** | **~155 ms** |
-| 64 块（~4 MB） | `4,190,656 B` | 64 数据 + 1 零块 | 98.5% | ~270 ms | **~15–16 MB/s** | ~270 ms |
-| 128 块（~8 MB，对齐 Win） | `8,381,312 B` | 128 数据 + 1 零块 | 99.2% | ~490 ms | **~16–17 MB/s** | ~490 ms |
+| 现状（1 块） | `65,000 B` | 1 数据 + 1 零块 | 49.6% | ~64 ms | ~1.0 MB/s | ~64 ms |
+| 16 块（~1 MB） | `1,047,664 B` | 16 数据 + 1 零块 | 94.1% | ~115 ms | ~8.7 MiB/s | ~115 ms |
+| 32 块（~2 MB，实测基线） | `2,095,328 B` | 32 数据 + 1 零块 | 97.0% | **171 ms（实测）** | **11.6 MiB/s（实测）** | ~171 ms |
+| 64 块（~4 MB） | `4,190,656 B` | 64 数据 + 1 零块 | 98.5% | ~285 ms | ~14.0 MiB/s | ~285 ms |
+| **128 块（~8 MB，当前默认 / 对齐 Win）** | **`8,381,312 B`** | **128 数据 + 1 零块** | **99.2%** | **~513 ms** | **~15.8–16.3 MiB/s** | ~513 ms |
 
-- **默认推荐 32 块（~2 MB，`2,095,328 B`）或 16 块（~1 MB，`1,047,664 B`）**：
-  - 与 128 块（~8 MB，`8,381,312 B`）相比，2 MB 已经拿到了 **97% 的有效载荷率** 和绝大部分吞吐收益（~13–14 MB/s，274 MB 约 20 秒传完），同时将单次不可抢占的 USB 独占时间控制在 **~155 ms** 左右；
-  - 鼠标从 Windows 移回 Mac 时，Mac 侧可在 ~150 ms 内响应 `Cmd_Notify_KM_Switch_To_Remote` 并回发 ACK，兼顾高速与鼠标丝滑切换。
-- **自适应块数降级（Adaptive Burst Fallback）**：
-  - 若当前突发块数 $N > 1$ 在连续写入时发生重试或收到 `0x06` 流控异常，自动将后续分块或重试降级（如 `32 → 16 → 4 → 1`），优先保证传输不断线。
-  - 注意：`pendingChunk` 降级拆分时需按新 `chunkSize` 重新对齐，或**更稳妥的做法是**：同一个文件一旦确定 `chunkSize`，整文件保持固定 `totalCount` 和 `chunkSize`（仅在单个文件开始前或整次连接健康度下降时调整下一个文件的初始 `N`），确保 `totalCount` 与 `currentCountIndex` 语义始终自洽。
+- **32 块真机基线诊断与默认切至 128 块（`8,381,312 B`，对齐 Windows `GO! Bridge`）**：
+  - 对 `32` 块（~261.5 MiB 文件、131 帧）的真实 SCSI 日志分析显示：传输稳定跑在 **11.6 MiB/s**（`p50` 帧间间隔 **171 ms**，期间 `sense 09/85` 为 0 次、切屏不丢框）；
+  - 进一步分解 SCSI CDB 耗时发现：USB 2.0 高速链路本身写入 64 KB 块仅 **~3.5–4.0 ms/块**（约 **~18.1 MiB/s**），而每帧开头的 `POLL tx=N → 首块 D9 2A` 有几乎恒定的 **~57 ms**（主要来自 Windows 对端轮询休眠周期），这是阻碍 `32` 块突破 `12 MiB/s` 的主导原因；
+  - 将默认突发提升至与 Windows 同等的 **128 块（`8,381,312 B`）**，并消除多余 `POLL tx=0`、中间 chunk 同步磁盘日志与多层 8 MB 拷贝后，57 ms 握手开销从占总时间 33% 降至 ~11%，理论吞吐逼近 **~15.8–16.3 MiB/s**（可通过 `KMLINK_TX_BLOCKS=32` 或 `64` 按需回调）；
+  - 鼠标从 Windows 移回 Mac 时，`stepOutgoingTransfer()` 每次最多只推进 1 帧并在 ~0.5 s 内让出 `usbQueue` 完成 `Cmd_Get_KM_Switch_Acknowlege`，兼顾高速传输与断流保护。
+- **自适应块数平滑降级（Adaptive Burst Fallback）**：
+  - 若当前突发块数 $N > 1$ 在首分片重试（第 2/4/6 次）发生连续写入失败，按 **`128 → 64 → 32 → 16 → 4 → 1`** 平滑降级并重新对齐分片计数，优先保证传输不断线。
 
 #### 2.2 协议与固件兼容性核验（真机实测发现与修复）
 
-初次真机验证（32 块突发）已确认在 USB SCSI 层可实现 **~11.4 MB/s（`rc=0`）** 的突发写入、且传输期间切回 Mac 不会再触发 Windows 传输框消失；但抓包进一步揭示出两项协议字段要求：
+真机验证（32 块突发，~261.5 MiB 大文件实测稳定 **11.6 MiB/s** 且切屏不消失、数据完整落地）确认了多块协议兼容性，并揭示出以下协议与时序要点：
 
 1. **`OTIFrame.encodedBlock` 中 `w[0]` 字段必须按 64 KB 块单调递增（关键发现）**：
    - 初版实现将多块发送的 `w[0]` 硬编码为 `1`（`w[0] = totalFragments > 1 ? 1 : sequence`），`w[1] = sequence`。真机下虽然 32 块 SCSI 写入全部返回 `rc=0`，但 Windows `OTiTransfer` 将所有多块 `0xA3` 静默丢弃（仅接收了单块的 `0xA1`、`0x37`、`0xA7`），导致无实际文件数据落地。
    - 核对 Windows 发往 Mac 的多块 `0xA3` RX 包头确认：Windows 端 `w[0]` 是**每个 64 KB 块递增 1 的全局块序号**（例如 73 块 `0xA3` 起始 `w[0]=0x07B9`，下一条 `0x37` 变为 `0x07B9 + 73 + 1 = 0x0803`），而 `w[1]` 才是每帧的消息序号。
    - 修复：[`OTISession`](../Sources/OTIFrame.swift) 维护 `nextBlockSequence`，按 `baseBlockSeq &+ UInt32(index)` 填写每个 64 KB 块的 `w[0]`（单块加 1，$N$ 块加 $N$，零伴随块不计数），使多块 `0xA3` 被对端正确重组接收。
-2. **`D8 00 03` 中 `txBlocks` 与桥固件 `0x06` / `0x07` 流控**：
-   - `sendBlocks` 发送 `totalTx = UInt8(min(255, paddedBlocks.count + 1))`；当 $N \le 128$ 时 `paddedBlocks.count + 1 <= 129 <= 255`，未超出 `UInt8` 上限。
-   - `SCSITaskShim.c` 默认保留 `POLL` 非 `0x07`（含 `0x06` 流控）以及多块 `0xA3` TX 第 0 块包头日志（忽略后续分片与零块），便于观测 `0x06` 流控与 `w[0]` 序列。
-3. **保留端序不变量**：
-   - 严格遵守 `AGENTS.md` 不变量：Mac → Windows 方向 `0xA3` 内层头（`sessionFileID`、`totalCount`、`currentCountIndex`、`dataLength`）继续使用 **big-endian**（[`OTIFileTransfer.encodeFileData`](../Sources/OTIFileTransfer.swift)）。
+2. **去除发送前冗余 `POLL tx=0` 与定时器双重轮询**：
+   - [`SCSITaskTransport.waitForTxReadyLocked`](../Sources/SCSITaskTransport.swift) 本身就会在等待 TX 就绪循环内自动接收并排空 `0x05` RX 块，因此发送前额外的 `drainPendingRxLocked()` 属于冗余 `POLL tx=0`；
+   - 在 [`LinkNode`](../Sources/LinkNode.swift) 中通过 `outgoingImmediatePending` 标记在连续出站步进期间跳过 50 ms 定时器的重复空闲 `pump()`（退避等待窗口仍保持定时器正常拉取 RX）。
+3. **`D8 00 03` 中 `txBlocks` 与桥固件 `0x06` / `0x07` 流控**：
+   - `sendBlocks` / `sendContiguousBlocks` 发送 `totalTx = UInt8(min(255, blockCount + 1))`；当 $N \le 128$ 时 `blockCount + 1 <= 129 <= 255`，未超出 `UInt8` 上限。
+   - `SCSITaskShim.c` 默认保留 `POLL` 非 `0x07`（含 `0x06` 流控）以及首/末 `0xA3` chunk 第 0 块包头日志（过滤中间 chunk 与后续分片），既便于观测异常流控、又避免传输期间同步写盘。
+4. **保留端序不变量**：
+   - 严格遵守 `AGENTS.md` 不变量：Mac → Windows 方向 `0xA3` 内层头（`sessionFileID`、`totalCount`、`currentCountIndex`、`dataLength`）继续使用 **big-endian**（[`OTIFileTransfer.encodeFileData`](../Sources/OTIFileTransfer.swift) / [`OTISession.sendFileDataChunk`](../Sources/OTIFrame.swift)）。
 
 ---
 
-### 阶段三（P2）：消除 C 层数据面开销
+### 阶段三（P2）：零拷贝数据面与 C/Swift 内存开销收敛
 
-1. **抑制高频数据块同步磁盘日志（[`Sources/SCSITaskShim.c`](../Sources/SCSITaskShim.c#L430-L497)）**：
-   - 当前 `oti_usb_exec` 每次执行 `D9 2A`（含 `0xA3` 数据块与 `type=0x00` 全零伴随块）及非零 `tx` 的 `POLL` 都会调用 `oti_scsi_log()` 同步打开/写入/关闭 `/tmp/kmlink-scsi.log`。
-   - 优化方案：默认对 `rc == 0` 的 `0xA3` 后续分片（`fragIdx > 0`）、`type=0x00` 零伴随块以及常规 `POLL 0x07` 跳过磁盘日志；**保留所有 `rc != 0` 失败、`POLL 0x06` 等非 `0x07` 流控、`0xA3` TX 第 0 块包头、控制帧（`0x39`/`0x01`/`0xA1`/`0x10`/`0x37`/`0xA7`/`0xA9`/`0x11`/`0x0f`）及握手日志**。提供环境变量开关 `KMLINK_SCSI_VERBOSE=1` 供抓包排查时按需开启全量日志。
-2. **复用 64 KB 发送缓冲区**：
-   - 在 `struct oti_usb`（[`Sources/SCSITaskShim.c`](../Sources/SCSITaskShim.c#L29-L41)）中预分配 `uint8_t *tx_scratch64k`，在串行持有 `SCSITaskTransport.lock` 时复用（注意：不能跨未加锁并发使用，当前 `SCSITaskTransport` 所有 `oti_usb_*` 调用均已处于 `lock` 保护下），消除每块 64 KB 的 `malloc`/`free`；
-   - 在 [`SCSITaskTransport.swift`](../Sources/SCSITaskTransport.swift#L293) 中使用静态复用的 `zeroBlock = Data(count: OTIFrame.frameSize)` 发送伴随块，避免每帧分配 64 KB 零数组。
+1. **抑制高频数据块同步磁盘日志（[`Sources/SCSITaskShim.c`](../Sources/SCSITaskShim.c)）**：
+   - 默认对 `rc == 0` 的 `0xA3` 后续分片（`fragIdx > 0`）、中间 chunk（保留首/末 chunk 第 0 块包头）、`type=0x00` 零伴随块以及常规 `POLL 0x07` 跳过 `/tmp/kmlink-scsi.log` 同步磁盘写入；提供 `KMLINK_SCSI_VERBOSE=1` 开启全量日志。
+2. **全链路零拷贝 TX 与 RX 优化**：
+   - **C 层（`SCSITaskShim.c`）**：去除 `oti_usb_send_raw_block64k` 内的 64 KB `memcpy` 与 `tx_buf64k` 中转（同步写直接传入调用方只读缓冲区），同时去除 `oti_usb_read_block64k` 读前不必要的 64 KB `memset`；
+   - **TX 编码与传输（[`OTIFrame.swift`](../Sources/OTIFrame.swift) + [`SCSITaskTransport.swift`](../Sources/SCSITaskTransport.swift)）**：新增 `OTISession.sendFileDataChunk` 与 `OTIMultiBlockTransport.sendContiguousBlocks`，复用连续 64 KB 对齐暂存缓冲 `txStagingBuffer` 直接组帧并按块指针零拷贝提交 `D9 2A`，任务空闲或断开时调用 `releaseStagingBuffer()` 释放；继续复用静态 `zeroBlock64K` 发送全零伴随块；
+   - **RX 重组与解析（[`SCSITaskTransport.swift`](../Sources/SCSITaskTransport.swift) + [`OTIFrame.swift`](../Sources/OTIFrame.swift) + [`OTIFileTransfer.swift`](../Sources/OTIFileTransfer.swift)）**：复用 `rxScratchBlock` 读取 64 KB RX 块；`OTIBlockAssembler.feed` 单次预分配完成重组；`OTIFrame.decode` 与 `OTIFileTransfer.parseFileData` 改为直接解析头部并以 `Data` 切片返回载荷，消除 Windows → Mac 每 8 MB 块上的多次全量数组复制。
 
 ---
 
@@ -194,14 +198,14 @@ $$\text{chunkSize} = N \times (65{,}496 - 17) = N \times 65{,}479$$
 
 | 文件 | 改动职责 | 优先级 |
 |---|---|---|
-| [`Sources/OTIFrame.swift`](../Sources/OTIFrame.swift) | `OTISession` 维护按 64 KB 块单调递增的 `w[0]`（`nextBlockSequence`）；允许 `sendFileStream` / 分片生成器按可配置 `chunkSize`（`N * 65,479`）读取分片；移除 `fulfillDownloadRequest` 失败后无条件发 `0xA7` 的逻辑 | P0 |
-| [`Sources/OTIFileTransfer.swift`](../Sources/OTIFileTransfer.swift) | 补充 Windows 下行控制/错误帧 `0x11`（session）与 `0x0f`（file）解码；导出按 `N * 65,479` 对齐的 `alignedFileChunkSize(blocksPerFrame:)` | P0 |
-| [`Sources/USBLink.swift`](../Sources/USBLink.swift) | 实现非阻塞 `OutgoingTransfer` 状态机、`stepOutgoingTransfer()`、分片退避重传（递增 seq）、`0x11`/`0x0f` 终止处理及进度回调 | P0 |
-| [`Sources/LinkNode.swift`](../Sources/LinkNode.swift) | 在 `usbQueue` 上实现与 `pump()` 交替步进的出站发送调度；防止待消费 RX 切屏期间 `flushPendingMouseMoves()` 抢先误判回切 | P0 |
-| [`Sources/SCSITaskTransport.swift`](../Sources/SCSITaskTransport.swift) | 复用静态 64 KB 全零伴随块；公开 `hasQueuedRx` 状态供调度参考；优化 `sendBlocks` 在多块并发冲突下的快速失败交还（避免在锁内死等） | P0/P1 |
-| [`Sources/SCSITaskShim.c`](../Sources/SCSITaskShim.c) | 过滤 `rc == 0` 的 `0xA3` 后续分片/`type=0x00`/`POLL 0x07` 高频同步写日志（保留 `POLL 0x06`、`0xA3` 第 0 块包头、`KMLINK_SCSI_VERBOSE=1` 开关与全量错误日志）；复用 64 KB TX 缓冲 | P2 |
+| [`Sources/OTIFrame.swift`](../Sources/OTIFrame.swift) | `OTISession` 维护按 64 KB 块单调递增的 `w[0]`（`nextBlockSequence`）；新增零拷贝 `sendFileDataChunk` 与 `releaseStagingBuffer()`；`OTIMultiBlockTransport` 新增 `sendContiguousBlocks`；`OTIFrame.decode` 改为头解析 + 切片提取 | P0 |
+| [`Sources/OTIFileTransfer.swift`](../Sources/OTIFileTransfer.swift) | 默认设为 `defaultOutgoingBlocksPerFrame = 128`（`8,381,312 B`）；导出 `alignedFileChunkSize(blocksPerFrame:)`；`parseFileData` 改为仅拷贝 17B 头 + `Data` 切片；补充 `0x11` / `0x0f` 解码 | P0 |
+| [`Sources/USBLink.swift`](../Sources/USBLink.swift) | 实现非阻塞 `OutgoingTransfer` 状态机、`stepOutgoingTransfer()` 调用 `sendFileDataChunk`、平滑降级 `128 -> 64 -> 32 -> 16 -> 4 -> 1`、`0x11`/`0x0f` 终止处理、空闲释放 staging buffer 及进度回调 | P0 |
+| [`Sources/LinkNode.swift`](../Sources/LinkNode.swift) | 在 `usbQueue` 上实现与 `pump()` 交替步进调度、`outgoingImmediatePending` 去重定时器轮询；防止待消费 RX 切屏期间 `flushPendingMouseMoves()` 抢先误判回切 | P0 |
+| [`Sources/SCSITaskTransport.swift`](../Sources/SCSITaskTransport.swift) | 实现零拷贝 `sendContiguousBlocks`，移除 `waitForTxReadyLocked` 前冗余 `drainPendingRxLocked()`；复用 `rxScratchBlock` 与单次预分配 `OTIBlockAssembler`；复用静态 64 KB 零块 | P0/P1 |
+| [`Sources/SCSITaskShim.c`](../Sources/SCSITaskShim.c) | 去除 TX `memcpy`/`tx_buf64k` 与 RX 读前 `memset`；过滤 `rc == 0` 的 `0xA3` 中间 chunk/后续分片/`type=0x00`/`POLL 0x07` 同步写盘日志（保留 `POLL 0x06`、首/末 `0xA3` chunk 包头、`KMLINK_SCSI_VERBOSE=1` 与错误日志） | P2 |
 | [`Sources/UI.swift`](../Sources/UI.swift) | 接入节流后的发送进度日志/状态更新 | P2/P3 |
-| [`Sources/main.swift`](../Sources/main.swift) | 在 `--selftest` 中补充多块 `0xA3` 编解码（含 `w[0]` 单调递增与 `8,381,312 B` 对齐校验）、非阻塞交错切屏、重试恢复、失败禁发 `0xA7` 及 `0x11`/`0x0f` 解析自测 | P0 |
+| [`Sources/main.swift`](../Sources/main.swift) | 在 `--selftest` 中补充 `sendFileDataChunk` 逐字节对齐与复用清零尾校验、`128 -> 64` 降级、非零 `startIndex` 切片解码，以及多块 `0xA3`、非阻塞切屏与 `0x11`/`0x0f` 自测 | P0 |
 
 ---
 

@@ -115,28 +115,36 @@ public struct OTIFrame {
 
     public static func decode(_ data: Data) -> OTIFrame? {
         guard data.count >= 0x15 else { return nil }
-        let p = [UInt8](data)
-        guard p[12] == 1, p[0x14] != 0 else { return nil }
-        let payloadLen = Int(p[16]) | (Int(p[17]) << 8) | (Int(p[18]) << 16) | (Int(p[19]) << 24)
-        guard payloadLen >= 1, payloadLen <= data.count - 0x14 else { return nil }
-        let type = p[0x14]
-        let start: Int
-        let length: Int
-        if type == 0x39 {
-            guard payloadLen >= 5, data.count >= 0x19 else { return nil }
-            let innerLE = Int(p[0x15]) | (Int(p[0x16]) << 8) | (Int(p[0x17]) << 16) | (Int(p[0x18]) << 24)
-            let innerBE = (Int(p[0x15]) << 24) | (Int(p[0x16]) << 16) | (Int(p[0x17]) << 8) | Int(p[0x18])
-            guard innerLE == payloadLen - 5 || innerBE == payloadLen - 5 else { return nil }
-            start = 0x19
-            length = payloadLen - 5
-        } else {
-            start = 0x14
-            length = payloadLen
+        let header: (seq: UInt32, type: UInt8, start: Int, end: Int)? = data.withUnsafeBytes { raw in
+            guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            guard p[12] == 1, p[0x14] != 0 else { return nil }
+            let payloadLen = Int(p[16]) | (Int(p[17]) << 8) | (Int(p[18]) << 16) | (Int(p[19]) << 24)
+            guard payloadLen >= 1, payloadLen <= raw.count - 0x14 else { return nil }
+            let type = p[0x14]
+            let start: Int
+            let length: Int
+            if type == 0x39 {
+                guard payloadLen >= 5, raw.count >= 0x19 else { return nil }
+                let innerLE = Int(p[0x15]) | (Int(p[0x16]) << 8) | (Int(p[0x17]) << 16) | (Int(p[0x18]) << 24)
+                let innerBE = (Int(p[0x15]) << 24) | (Int(p[0x16]) << 16) | (Int(p[0x17]) << 8) | Int(p[0x18])
+                guard innerLE == payloadLen - 5 || innerBE == payloadLen - 5 else { return nil }
+                start = 0x19
+                length = payloadLen - 5
+            } else {
+                start = 0x14
+                length = payloadLen
+            }
+            let seq = UInt32(p[4]) | (UInt32(p[5]) << 8) | (UInt32(p[6]) << 16) | (UInt32(p[7]) << 24)
+            let end = start + length
+            guard end <= raw.count else { return nil }
+            return (seq, type, start, end)
         }
-        let seq = UInt32(p[4]) | (UInt32(p[5]) << 8) | (UInt32(p[6]) << 16) | (UInt32(p[7]) << 24)
-        let end = start + length
-        guard end <= data.count else { return nil }
-        return OTIFrame(sequence: seq, payloadType: type, payload: Data(p[start..<end]))
+        guard let header else { return nil }
+        let base = data.startIndex
+        return OTIFrame(
+            sequence: header.seq,
+            payloadType: header.type,
+            payload: Data(data[(base + header.start)..<(base + header.end)]))
     }
 
     /// Return the full 64 KB frame matching `SCSI dir=1 len=65536`.
@@ -573,11 +581,23 @@ public protocol OTITransport {
 public protocol OTIMultiBlockTransport: OTITransport {
     func sendBlocks(_ blocks: [Data]) throws
     func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws
+    func sendContiguousBlocks(_ buffer: UnsafeRawBufferPointer, blockCount: Int, maxAttempts: Int) throws
 }
 
 public extension OTIMultiBlockTransport {
     func sendBlocks(_ blocks: [Data], maxAttempts: Int) throws {
         try sendBlocks(blocks)
+    }
+
+    func sendContiguousBlocks(_ buffer: UnsafeRawBufferPointer, blockCount: Int, maxAttempts: Int) throws {
+        guard blockCount > 0 else { return }
+        guard let base = buffer.baseAddress, buffer.count >= blockCount * OTIFrame.frameSize else { return }
+        var blocks: [Data] = []
+        blocks.reserveCapacity(blockCount)
+        for idx in 0..<blockCount {
+            blocks.append(Data(bytes: base.advanced(by: idx * OTIFrame.frameSize), count: OTIFrame.frameSize))
+        }
+        try sendBlocks(blocks, maxAttempts: maxAttempts)
     }
 }
 
@@ -592,8 +612,13 @@ public final class OTISession {
     private let transport: OTITransport
     private var nextSequence: UInt32 = 1
     private var nextBlockSequence: UInt32 = 1
+    private var txStagingBuffer = Data()
 
     public init(transport: OTITransport) { self.transport = transport }
+
+    public func releaseStagingBuffer() {
+        txStagingBuffer.removeAll(keepingCapacity: false)
+    }
 
     public func login() throws {
         try sendFrame(payloadType: 0xA1, payload: OTIXML.loginPayload())
@@ -711,12 +736,11 @@ public final class OTISession {
     ) throws {
         let effectiveChunkSize = max(1, chunkSize)
         if fileSize == 0 {
-            let payload = OTIFileTransfer.encodeFileData(
+            try sendFileDataChunk(
                 sessionFileID: sessionFileID,
                 totalCount: 1,
                 currentCountIndex: 1,
                 data: Data())
-            try sendFrame(payloadType: 0xA3, payload: payload)
             return
         }
         let total = UInt32((fileSize + UInt64(effectiveChunkSize) - 1) / UInt64(effectiveChunkSize))
@@ -724,14 +748,117 @@ public final class OTISession {
         while index <= total {
             let chunk = try handle.read(upToCount: effectiveChunkSize) ?? Data()
             if chunk.isEmpty { break }
-            let payload = OTIFileTransfer.encodeFileData(
+            try sendFileDataChunk(
                 sessionFileID: sessionFileID,
                 totalCount: total,
                 currentCountIndex: index,
                 data: chunk)
-            try sendFrame(payloadType: 0xA3, payload: payload)
             index += 1
         }
+    }
+
+    /// Encodes a `0xA3` file data chunk directly into the reusable 64 KB-aligned
+    /// staging buffer and submits it in a single contiguous multi-block burst.
+    public func sendFileDataChunk(
+        sessionFileID: UInt32,
+        totalCount: UInt32,
+        currentCountIndex: UInt32,
+        data: Data,
+        maxTransportAttempts: Int? = nil
+    ) throws {
+        let headerSize = OTIFileTransfer.fileDataHeaderSize
+        let maxPayload = OTIFrame.maxBlockPayload
+        let totalPayloadBytes = headerSize + data.count
+        let totalBlocks = max(1, (totalPayloadBytes + maxPayload - 1) / maxPayload)
+        let neededBytes = totalBlocks * OTIFrame.frameSize
+        if txStagingBuffer.count < neededBytes {
+            txStagingBuffer.count = neededBytes
+        }
+
+        let seq = nextSequence
+        let baseBlockSeq = nextBlockSequence
+        nextSequence &+= 1
+        nextBlockSequence &+= UInt32(totalBlocks)
+
+        let dataLen = data.count
+        let dataBase = data.startIndex
+        txStagingBuffer.withUnsafeMutableBytes { raw in
+            guard let bufBase = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var dataOffset = 0
+            for idx in 0..<totalBlocks {
+                let blk = bufBase.advanced(by: idx * OTIFrame.frameSize)
+                let bodyOffset: Int
+                let bodyLen: Int
+                let dataCopyCount: Int
+                if idx == 0 {
+                    blk[0x14] = 0xA3
+                    Self.writeBE32(blk.advanced(by: 0x15), sessionFileID)
+                    Self.writeBE32(blk.advanced(by: 0x19), totalCount)
+                    Self.writeBE32(blk.advanced(by: 0x1D), currentCountIndex)
+                    Self.writeBE32(blk.advanced(by: 0x21), UInt32(dataLen))
+                    dataCopyCount = min(dataLen, maxPayload - headerSize)
+                    if dataCopyCount > 0 {
+                        data.copyBytes(
+                            to: blk.advanced(by: 0x14 + headerSize),
+                            from: (dataBase + dataOffset)..<(dataBase + dataOffset + dataCopyCount))
+                    }
+                    bodyOffset = 0x14 + headerSize + dataCopyCount
+                    bodyLen = headerSize + dataCopyCount
+                } else {
+                    dataCopyCount = min(dataLen - dataOffset, maxPayload)
+                    if dataCopyCount > 0 {
+                        data.copyBytes(
+                            to: blk.advanced(by: 0x14),
+                            from: (dataBase + dataOffset)..<(dataBase + dataOffset + dataCopyCount))
+                    }
+                    bodyOffset = 0x14 + dataCopyCount
+                    bodyLen = dataCopyCount
+                }
+                dataOffset += dataCopyCount
+
+                if bodyOffset < OTIFrame.mirrorOffset {
+                    memset(blk.advanced(by: bodyOffset), 0, OTIFrame.mirrorOffset - bodyOffset)
+                }
+
+                Self.writeLE32(blk, baseBlockSeq &+ UInt32(idx))
+                Self.writeLE32(blk.advanced(by: 4), seq)
+                Self.writeLE32(blk.advanced(by: 8), UInt32(idx))
+                Self.writeLE32(blk.advanced(by: 12), UInt32(totalBlocks))
+                Self.writeLE32(blk.advanced(by: 16), UInt32(bodyLen))
+                memcpy(blk.advanced(by: OTIFrame.mirrorOffset), blk, 20)
+            }
+        }
+
+        if let multi = transport as? OTIMultiBlockTransport {
+            let attempts = maxTransportAttempts ?? 4
+            try txStagingBuffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                try multi.sendContiguousBlocks(
+                    UnsafeRawBufferPointer(start: base, count: neededBytes),
+                    blockCount: totalBlocks,
+                    maxAttempts: attempts)
+            }
+        } else {
+            for idx in 0..<totalBlocks {
+                let start = idx * OTIFrame.frameSize
+                let block = Data(txStagingBuffer[start..<(start + OTIFrame.frameSize)])
+                try transport.send(frame: block)
+            }
+        }
+    }
+
+    private static func writeLE32(_ dst: UnsafeMutablePointer<UInt8>, _ v: UInt32) {
+        dst[0] = UInt8(v & 0xFF)
+        dst[1] = UInt8((v >> 8) & 0xFF)
+        dst[2] = UInt8((v >> 16) & 0xFF)
+        dst[3] = UInt8((v >> 24) & 0xFF)
+    }
+
+    private static func writeBE32(_ dst: UnsafeMutablePointer<UInt8>, _ v: UInt32) {
+        dst[0] = UInt8((v >> 24) & 0xFF)
+        dst[1] = UInt8((v >> 16) & 0xFF)
+        dst[2] = UInt8((v >> 8) & 0xFF)
+        dst[3] = UInt8(v & 0xFF)
     }
 
     public func fulfillDownloadRequest(

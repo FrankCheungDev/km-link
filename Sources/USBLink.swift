@@ -220,6 +220,7 @@ public final class USBLink {
 
     public func stop() {
         clearAllOutgoingTransfers(errorReason: nil)
+        session.releaseStagingBuffer()
         clearPendingSwitch()
         peerHandlesSwitchAck = false
         handshakeNextStep = 8
@@ -1146,6 +1147,9 @@ public final class USBLink {
         var tx = outgoingTransfers.remove(at: index)
         try? tx.handle?.close()
         tx.handle = nil
+        if outgoingTransfers.isEmpty {
+            session.releaseStagingBuffer()
+        }
         if let reason, !reason.isEmpty {
             let prefix = tx.filePath.isEmpty ? "" : "\(tx.filePath): "
             onFileError?("\(prefix)\(reason)")
@@ -1314,14 +1318,13 @@ public final class USBLink {
         }
 
         let chunk = tx.pendingChunkData ?? Data()
-        let payload = OTIFileTransfer.encodeFileData(
-            sessionFileID: file.fileID,
-            totalCount: tx.totalChunks,
-            currentCountIndex: tx.nextChunkIndex,
-            data: chunk)
-
         do {
-            try session.sendFrame(payloadType: 0xA3, payload: payload, maxTransportAttempts: 1)
+            try session.sendFileDataChunk(
+                sessionFileID: file.fileID,
+                totalCount: tx.totalChunks,
+                currentCountIndex: tx.nextChunkIndex,
+                data: chunk,
+                maxTransportAttempts: 1)
             tx.sentBytes += UInt64(chunk.count)
             tx.pendingChunkData = nil
             tx.retryCount = 0
@@ -1354,8 +1357,9 @@ public final class USBLink {
             }
 
             tx.retryCount += 1
-            if !tx.sentAnyChunkForCurrentFile && tx.blocksPerFrame > 1 && (tx.retryCount == 2 || tx.retryCount == 4) {
-                let nextBurst: Int = tx.blocksPerFrame > 16 ? 16 : (tx.blocksPerFrame > 4 ? 4 : 1)
+            if !tx.sentAnyChunkForCurrentFile && tx.blocksPerFrame > 1
+                && (tx.retryCount == 2 || tx.retryCount == 4 || tx.retryCount == 6) {
+                let nextBurst = Self.steppedDownBurst(from: tx.blocksPerFrame)
                 tx.blocksPerFrame = nextBurst
                 try? tx.handle?.seek(toOffset: 0)
                 tx.pendingChunkData = nil
@@ -1379,6 +1383,16 @@ public final class USBLink {
             } else {
                 abortOutgoingTransfer(at: 0, reason: "\(error)")
             }
+        }
+    }
+
+    private static func steppedDownBurst(from current: Int) -> Int {
+        switch current {
+        case 65...: return 64
+        case 33...64: return 32
+        case 17...32: return 16
+        case 5...16: return 4
+        default: return 1
         }
     }
 
@@ -1413,6 +1427,9 @@ public final class USBLink {
                 payload: OTIFileTransfer.encodeDownloadFinish(multiSessionID: tx.multiSessionID),
                 maxTransportAttempts: 2)
             outgoingTransfers.removeFirst()
+            if outgoingTransfers.isEmpty {
+                session.releaseStagingBuffer()
+            }
         } catch {
             handleOutgoingControlFailure(&tx, error: error, maxRetries: 4, label: "download finish")
         }

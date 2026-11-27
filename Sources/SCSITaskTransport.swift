@@ -53,24 +53,30 @@ public struct OTIBlockAssembler {
         partials.removeValue(forKey: seq)
         order.removeAll { $0 == seq }
 
-        var payload = Data()
-        payload.reserveCapacity(entry.total * OTIFrame.maxBlockPayload)
+        var totalPayload = 0
         for idx in 0..<entry.total {
             guard let part = entry.chunks[idx] else { return nil }
-            payload.append(part)
+            totalPayload += part.count
         }
-        guard let first = payload.first, first != 0 else { return nil }
+        guard let first = entry.chunks[0]?.first, first != 0 else { return nil }
 
-        var reassembled = Data(count: 0x14)
+        var reassembled = Data(count: 0x14 + totalPayload)
         reassembled.withUnsafeMutableBytes { raw in
             let w = raw.bindMemory(to: UInt32.self)
             w[0] = 1
             w[1] = seq
             w[2] = 0
             w[3] = 1
-            w[4] = UInt32(payload.count)
+            w[4] = UInt32(totalPayload)
+            guard let dstBase = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var offset = 0x14
+            for idx in 0..<entry.total {
+                if let part = entry.chunks[idx], !part.isEmpty {
+                    part.copyBytes(to: dstBase.advanced(by: offset), count: part.count)
+                    offset += part.count
+                }
+            }
         }
-        reassembled.append(payload)
         return reassembled
     }
 
@@ -119,6 +125,7 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
     private var handle: OpaquePointer?
     private var rxQueue: [Data] = []
     private var rxAssembler = OTIBlockAssembler()
+    private var rxScratchBlock = [UInt8](repeating: 0, count: OTIFrame.frameSize)
     public private(set) var lastStatusBytes: [UInt8] = []
     public private(set) var functionType: UInt8 = 0
 
@@ -277,10 +284,30 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
             paddedBlocks.append(padded)
         }
 
-        // Measured on the real bridge: writing while an RX block is still
-        // pending makes the data-out abort 1.28 s later with CHECK CONDITION
-        // (NO SENSE). Draining RX until the poll reports idle first, and
-        // retrying with a short delay, turned 2/8 successes into 8/8.
+        try sendBlockBurst(blockCount: paddedBlocks.count, maxAttempts: maxAttempts) { h, idx in
+            try sendRawBlockLocked(h, bytes: paddedBlocks[idx])
+        }
+    }
+
+    public func sendContiguousBlocks(_ buffer: UnsafeRawBufferPointer, blockCount: Int, maxAttempts: Int) throws {
+        guard blockCount > 0 else { return }
+        guard let rawBase = buffer.baseAddress, buffer.count >= blockCount * OTIFrame.frameSize else {
+            throw TransportError.invalidFrameSize(buffer.count)
+        }
+        let ptrBase = rawBase.assumingMemoryBound(to: UInt8.self)
+        try sendBlockBurst(blockCount: blockCount, maxAttempts: maxAttempts) { h, idx in
+            try sendRawPointerLocked(h, ptr: ptrBase.advanced(by: idx * OTIFrame.frameSize))
+        }
+    }
+
+    private func sendBlockBurst(
+        blockCount: Int,
+        maxAttempts: Int,
+        writeBlock: (OpaquePointer, Int) throws -> Void
+    ) throws {
+        // Measured on the real bridge: waitForTxReadyLocked already drains any
+        // pending 0x05 RX blocks before returning 0x07/0x06, so a separate
+        // drainPendingRxLocked poll beforehand is unnecessary overhead.
         let attempts = max(1, maxAttempts)
         var lastError: Error = TransportError.notConnected
         for attempt in 1...attempts {
@@ -288,16 +315,14 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
             let result: Error? = {
                 do {
                     guard let h = handle else { throw TransportError.notConnected }
-                    // Drain anything the peer queued before pushing our frame.
-                    _ = try? drainPendingRxLocked(h)
-                    let totalTx = UInt8(min(255, paddedBlocks.count + 1))
+                    let totalTx = UInt8(min(255, blockCount + 1))
                     let status = try waitForTxReadyLocked(h, txBlocks: totalTx)
-                    for (idx, padded) in paddedBlocks.enumerated() {
+                    for idx in 0..<blockCount {
                         if idx > 0 && status == 0x06 {
-                            let rem = UInt8(min(255, paddedBlocks.count - idx + 1))
+                            let rem = UInt8(min(255, blockCount - idx + 1))
                             _ = try waitForTxReadyLocked(h, txBlocks: rem)
                         }
-                        try sendRawBlockLocked(h, bytes: padded)
+                        try writeBlock(h, idx)
                     }
                     if status == 0x06 {
                         _ = try waitForTxReadyLocked(h, txBlocks: 1)
@@ -408,10 +433,16 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
     }
 
     private func sendRawBlockLocked(_ h: OpaquePointer, bytes: Data) throws {
-        let rc = bytes.withUnsafeBytes { raw -> Int32 in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return oti_usb_send_raw_block64k(h, base)
+        try bytes.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                throw TransportError.invalidFrameSize(bytes.count)
+            }
+            try sendRawPointerLocked(h, ptr: base)
         }
+    }
+
+    private func sendRawPointerLocked(_ h: OpaquePointer, ptr: UnsafePointer<UInt8>) throws {
+        let rc = oti_usb_send_raw_block64k(h, ptr)
         if rc != 0 {
             let errInfo = readLastError(h)
             throw TransportError.writeFailed(rc, errInfo.status, errInfo.sense)
@@ -419,9 +450,8 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
     }
 
     private func drainRxBlocksLocked(_ h: OpaquePointer, count: Int) throws {
-        var block = [UInt8](repeating: 0, count: OTIFrame.frameSize)
         for _ in 0..<count {
-            let rc = block.withUnsafeMutableBufferPointer { buf -> Int32 in
+            let rc = rxScratchBlock.withUnsafeMutableBufferPointer { buf -> Int32 in
                 guard let base = buf.baseAddress else { return -1 }
                 return oti_usb_read_block64k(h, base)
             }
@@ -429,7 +459,7 @@ public final class SCSITaskTransport: OTIHIDTransport, OTIMultiBlockTransport {
                 let errInfo = readLastError(h)
                 throw TransportError.readFailed(rc, errInfo.status, errInfo.sense)
             }
-            if let assembled = rxAssembler.feed(block) {
+            if let assembled = rxAssembler.feed(rxScratchBlock) {
                 rxQueue.append(assembled)
             }
         }

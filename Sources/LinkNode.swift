@@ -49,6 +49,7 @@ final class LinkNode {
     private var consecutivePollErrors = 0
     private var consecutiveHIDFailures = 0
     private var outgoingPumpScheduled = false
+    private var outgoingImmediatePending = false
     private var outgoingWakeWorkItem: DispatchWorkItem?
     private var peerEndedMasterDuringDrain = false
     /// While a KM switch is in flight the bridge must not be polled between the
@@ -203,6 +204,9 @@ final class LinkNode {
                        leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             guard let self, self.usb.state == .connected else { return }
+            if self.outgoingImmediatePending && self.usb.hasPendingOutgoingTransfer {
+                return
+            }
             do {
                 try self.usb.pump()
                 self.consecutivePollErrors = 0
@@ -255,6 +259,7 @@ final class LinkNode {
         outgoingWakeWorkItem?.cancel()
         outgoingWakeWorkItem = nil
         outgoingPumpScheduled = false
+        outgoingImmediatePending = false
     }
 
     private func scheduleOutgoingTransferStep() {
@@ -272,13 +277,16 @@ final class LinkNode {
         }
         outgoingWakeWorkItem = item
         if delay > 0.005 {
+            outgoingImmediatePending = false
             usbQueue.asyncAfter(deadline: .now() + delay, execute: item)
         } else {
+            outgoingImmediatePending = true
             usbQueue.async(execute: item)
         }
     }
 
     private func runOutgoingTransferStep() {
+        outgoingImmediatePending = false
         guard running, usb.state == .connected else { return }
         do {
             try usb.pump()

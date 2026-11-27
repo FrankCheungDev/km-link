@@ -48,7 +48,7 @@ public struct OTIFileNode: Equatable {
 public enum OTIFileTransfer {
     public static let nodeInfoSize = 824
     public static let fileDataHeaderSize = 17
-    public static let defaultOutgoingBlocksPerFrame = 32
+    public static let defaultOutgoingBlocksPerFrame = 128
 
     public static func alignedFileChunkSize(blocksPerFrame: Int) -> Int {
         let clamped = max(1, min(128, blocksPerFrame))
@@ -397,8 +397,9 @@ public enum OTIFileTransfer {
     /// u8 0xa3, u32 sessionFileID, u32 totalCount,
     /// u32 currentCountIndex (1-based), u32 dataLength, data.
     public static func parseFileData(_ payload: Data) -> FileDataHeader? {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= 17, bytes[0] == 0xa3,
+        guard payload.count >= 17 else { return nil }
+        let bytes = [UInt8](payload.prefix(17))
+        guard bytes[0] == 0xa3,
               let sessionBE = u32be(bytes, 1),
               let totalBE = u32be(bytes, 5),
               let indexBE = u32be(bytes, 9),
@@ -407,7 +408,7 @@ public enum OTIFileTransfer {
               let totalLE = u32le(bytes, 5),
               let indexLE = u32le(bytes, 9),
               let lengthLE = u32le(bytes, 13) else { return nil }
-        let available = bytes.count - 17
+        let available = payload.count - 17
         let beExact = Int(lengthBE) == available
         let leExact = Int(lengthLE) == available
         let beCountsSane = totalBE >= 1 && indexBE >= 1 && indexBE <= totalBE && totalBE <= 0x0010_0000
@@ -429,9 +430,10 @@ public enum OTIFileTransfer {
         let index = useLE ? indexLE : indexBE
         let length = useLE ? lengthLE : lengthBE
         let take = min(Int(length), available)
+        let base = payload.startIndex
         return FileDataHeader(sessionFileID: session, totalCount: total,
                               currentCountIndex: index, dataLength: length,
-                              data: Data(bytes[17..<(17 + take)]),
+                              data: Data(payload[(base + 17)..<(base + 17 + take)]),
                               truncated: take < Int(length))
     }
 

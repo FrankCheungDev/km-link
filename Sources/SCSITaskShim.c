@@ -32,7 +32,6 @@ struct oti_usb {
     IOCFPlugInInterface **plugin;
     SCSITaskDeviceInterface **dev;
     SCSITaskInterface **task;
-    uint8_t *tx_buf64k;
     bool has_exclusive;
     uint8_t function_type;
     int last_kr;
@@ -307,19 +306,6 @@ oti_usb_t *oti_usb_open(int *err_out) {
         return NULL;
     }
 
-    h->tx_buf64k = (uint8_t *)malloc(65536);
-    if (!h->tx_buf64k) {
-        (*dev)->ReleaseExclusiveAccess(dev);
-        (*dev)->Release(dev);
-        (*plugin)->Stop(plugin);
-        (*plugin)->Release(plugin);
-        IOObjectRelease(svc);
-        dlclose(dl_handle);
-        free(h);
-        if (err_out) *err_out = (int)kIOReturnNoMemory;
-        return NULL;
-    }
-
     h->dl_handle = dl_handle;
     h->service = svc;
     h->plugin = plugin;
@@ -333,10 +319,6 @@ oti_usb_t *oti_usb_open(int *err_out) {
 void oti_usb_close(oti_usb_t *h) {
     if (!h) return;
     oti_scsi_log("close svc=0x%x", (unsigned int)h->service);
-    if (h->tx_buf64k) {
-        free(h->tx_buf64k);
-        h->tx_buf64k = NULL;
-    }
     if (h->task) {
         (*h->task)->Release(h->task);
         h->task = NULL;
@@ -473,6 +455,12 @@ int oti_usb_exec(oti_usb_t *h,
                 should_log = false;
             } else if (total_frags > 1 && frag_idx > 0) {
                 should_log = false;
+            } else if (cdb[1] == 0x2A && frag_idx == 0 && b[0x14] == 0xA3 && len >= 0x21) {
+                uint32_t total_chunks = ((uint32_t)b[0x19] << 24) | ((uint32_t)b[0x1A] << 16)
+                                      | ((uint32_t)b[0x1B] << 8) | (uint32_t)b[0x1C];
+                uint32_t cur_chunk = ((uint32_t)b[0x1D] << 24) | ((uint32_t)b[0x1E] << 16)
+                                   | ((uint32_t)b[0x1F] << 8) | (uint32_t)b[0x20];
+                should_log = (cur_chunk == 1 || cur_chunk == total_chunks);
             } else if (cdb[1] == 0x28 && b[0x14] == 0) {
                 should_log = false;
             } else {
@@ -618,7 +606,6 @@ int oti_usb_read_block64k(oti_usb_t *h, uint8_t buf[65536]) {
     const uint8_t cdb[16] = {
         0xD9, 0x28, 0x64, 0,0,0,0,0,0,0,0,0,0,0, 0x4F, 0x54
     };
-    memset(buf, 0, 65536);
     return oti_usb_exec(h, cdb, buf, 65536, 2, 2000, NULL, NULL, NULL);
 }
 
@@ -627,17 +614,7 @@ int oti_usb_send_raw_block64k(oti_usb_t *h, const uint8_t frame[65536]) {
     const uint8_t cdb_put[16] = {
         0xD9, 0x2A, 0xFF, 0,0,0,0,0,0,0,0,0,0,0, 0x4F, 0x54
     };
-    uint8_t *tx_buf = h->tx_buf64k;
-    bool allocated = false;
-    if (!tx_buf) {
-        tx_buf = (uint8_t *)malloc(65536);
-        if (!tx_buf) return (int)kIOReturnNoMemory;
-        allocated = true;
-    }
-    memcpy(tx_buf, frame, 65536);
-    int r = oti_usb_exec(h, cdb_put, tx_buf, 65536, 1, 2000, NULL, NULL, NULL);
-    if (allocated) free(tx_buf);
-    return r;
+    return oti_usb_exec(h, cdb_put, (void *)frame, 65536, 1, 2000, NULL, NULL, NULL);
 }
 
 int oti_usb_write_frame64k(oti_usb_t *h, const uint8_t frame[65536]) {

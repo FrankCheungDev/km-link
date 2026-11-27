@@ -1076,6 +1076,36 @@ private func runSelfTest() -> Int32 {
         try assertTrue(adA3.count == 2, "18b 1.2 MB stepped down to 16 blocks splits into 2 chunks, got \(adA3.count)")
         try assertTrue(adLogs.contains(where: { $0.contains("stepped down to 16 block(s)") }),
                        "18b logs adaptive step-down to 16 blocks")
+
+        // 18c: Pre-first-chunk failure steps burst down 128 -> 64 cleanly
+        let step128File = biDirTmpDir.appendingPathComponent("retry-128-64.bin")
+        var step128Data = Data(count: 5_000_000)
+        for i in 0..<step128Data.count { step128Data[i] = UInt8((i * 29 + 5) & 0xFF) }
+        try step128Data.write(to: step128File)
+        let ad128Mock = MockOTITransport()
+        let ad128Link = USBLink(transport: ad128Mock)
+        try assertTrue(ad128Link.outgoingBlocksPerFrame == 128, "Default outgoingBlocksPerFrame should be 128")
+        ad128Link.outgoingRetryDelayScale = 0
+        ad128Link.stageFiles([step128File])
+        var ad128Sent: UInt64 = 0
+        var ad128Logs: [String] = []
+        ad128Link.onFileSent = { _, sz in ad128Sent = sz }
+        ad128Link.onLog = { ad128Logs.append($0) }
+        try ad128Link.start()
+        ad128Mock.sent.removeAll()
+        ad128Mock.incoming = [OTIFrame(sequence: 1, payloadType: 0x10,
+                                       payload: makeWinDownloadRequest(sessionID: 0x33, fileID: 0x34, path: step128File.path)).transferData()]
+        try ad128Link.pump()
+        _ = try ad128Link.stepOutgoingTransfer() // 0xA1 ack
+        ad128Mock.failNextSendCount = 2
+        try drainOutgoing(ad128Link)
+        let ad128A3 = decodeSentFrames(ad128Mock.sent).filter { $0.payloadType == 0xA3 }
+        let ad128Bytes = ad128A3.compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }.reduce(Data(), +)
+        try assertTrue(ad128Sent == UInt64(step128Data.count) && ad128Bytes == step128Data,
+                       "18c 128->64 step-down preserves exact 5 MB bytes")
+        try assertTrue(ad128A3.count == 2, "18c 5 MB stepped down to 64 blocks splits into 2 chunks, got \(ad128A3.count)")
+        try assertTrue(ad128Logs.contains(where: { $0.contains("stepped down to 64 block(s)") }),
+                       "18c logs adaptive step-down to 64 blocks")
         print("PASS: Transient chunk retry & adaptive burst step-down")
 
         // 19. Exhausted retries abort transfer cleanly WITHOUT sending 0xA7
@@ -1152,6 +1182,72 @@ private func runSelfTest() -> Int32 {
                            "\(label) emits error without sending further 0xA3 or 0xA7")
         }
         print("PASS: Windows 0x11 / 0x0f transfer notice parsing & mid-transfer abort")
+
+        // 21. Zero-copy sendFileDataChunk byte-exactness, tail zeroing, & non-zero startIndex slicing
+        try assertTrue(OTIFileTransfer.defaultOutgoingBlocksPerFrame == 128,
+                       "defaultOutgoingBlocksPerFrame must be 128")
+        let chunkSizes = [0, 100, 65_479, 70_000, 2_095_328, 8_381_312, 100]
+        let zcMock = MockOTITransport()
+        let zcSession = OTISession(transport: zcMock)
+        let refMock = MockOTITransport()
+        let refSession = OTISession(transport: refMock)
+
+        for (idx, sz) in chunkSizes.enumerated() {
+            var raw = Data(count: sz + 5)
+            for i in 0..<raw.count { raw[i] = UInt8((i * 31 + idx * 7 + 3) & 0xFF) }
+            let slice = raw[5...] // verify non-zero startIndex Data handling
+            let chunkIndex = UInt32(idx + 1)
+            let totalChunks = UInt32(chunkSizes.count)
+            try zcSession.sendFileDataChunk(
+                sessionFileID: 0x11223344,
+                totalCount: totalChunks,
+                currentCountIndex: chunkIndex,
+                data: slice,
+                maxTransportAttempts: 1)
+            let refPayload = OTIFileTransfer.encodeFileData(
+                sessionFileID: 0x11223344,
+                totalCount: totalChunks,
+                currentCountIndex: chunkIndex,
+                data: Data(slice))
+            try refSession.sendFrame(payloadType: 0xA3, payload: refPayload, maxTransportAttempts: 1)
+
+            try assertTrue(zcMock.sent == refMock.sent,
+                           "sendFileDataChunk(\(sz)B, step \(idx)) must match encodedBlocks byte-for-byte")
+            if idx == chunkSizes.count - 1, let lastSmallBlock = zcMock.sentBlockBursts.last?.last {
+                let tailStart = 0x14 + OTIFileTransfer.fileDataHeaderSize + sz
+                let tailAllZero = lastSmallBlock[tailStart..<OTIFrame.mirrorOffset].allSatisfy { $0 == 0 }
+                try assertTrue(tailAllZero, "Staging buffer reuse after 8 MB burst must leave zero-padded tail")
+            }
+        }
+        zcSession.releaseStagingBuffer()
+
+        // Non-zero startIndex Data slice decode & parseFileData check (both 0xA3 and 0x39)
+        let sliceSample = Data((0..<256).map { UInt8(($0 * 13 + 1) & 0xFF) })
+        let sliceFrameA3 = OTIFrame(
+            sequence: 77,
+            payloadType: 0xA3,
+            payload: OTIFileTransfer.encodeFileData(
+                sessionFileID: 0xAABBCCDD,
+                totalCount: 2,
+                currentCountIndex: 1,
+                data: sliceSample)).encoded()
+        let prefixedA3 = Data([0x99, 0x88, 0x77]) + sliceFrameA3
+        let decodedA3Slice = OTIFrame.decode(prefixedA3[3...])
+        try assertTrue(decodedA3Slice?.sequence == 77 && decodedA3Slice?.payloadType == 0xA3,
+                       "OTIFrame.decode must support non-zero startIndex 0xA3 slice")
+        let prefixedA3Payload = Data([0x55, 0x66]) + decodedA3Slice!.payload
+        let parsedA3Slice = OTIFileTransfer.parseFileData(prefixedA3Payload[2...])
+        try assertTrue(parsedA3Slice?.sessionFileID == 0xAABBCCDD && parsedA3Slice?.data == sliceSample
+                       && parsedA3Slice?.truncated == false && parsedA3Slice?.data.startIndex == 0,
+                       "OTIFileTransfer.parseFileData must support non-zero startIndex slice")
+
+        let xmlEnvelope = OTIXML.clipboardPayload(text: "slice-decode-check")
+        let sliceFrame39 = OTIFrame(sequence: 88, payloadType: 0x39, payload: xmlEnvelope).encoded()
+        let prefixed39 = Data([0x11, 0x22, 0x33, 0x44]) + sliceFrame39
+        let decoded39Slice = OTIFrame.decode(prefixed39[4...])
+        try assertTrue(decoded39Slice?.sequence == 88 && decoded39Slice?.payload == xmlEnvelope,
+                       "OTIFrame.decode must support non-zero startIndex 0x39 slice")
+        print("PASS: Zero-copy sendFileDataChunk, buffer reuse zero-tail, & non-zero slice decode")
 
         print("ALL SELFTESTS PASSED")
         return 0

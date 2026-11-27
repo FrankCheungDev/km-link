@@ -1,0 +1,53 @@
+#!/bin/bash
+# Validates commit messages against Conventional Commits rules.
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  echo "Usage: commit-msg <commit-msg-file>" >&2
+  exit 2
+fi
+
+# Extract the first non-empty, non-comment line before any git-commit scissor marker.
+SUBJECT="$(awk '
+  /^# ------------------------ >8 ------------------------/ { exit }
+  /^[[:space:]]*#/ { next }
+  /^[[:space:]]*$/ { next }
+  { gsub(/\r$/, ""); print; exit }
+' "$MSG_FILE")"
+
+if [ -z "$SUBJECT" ]; then
+  echo "ERROR: Commit message subject is empty." >&2
+  exit 1
+fi
+
+# Allow Git-generated merge, revert, and autosquash subjects.
+if printf '%s\n' "$SUBJECT" | grep -Eq '^(Merge |Revert |fixup! |squash! |amend! )'; then
+  exit 0
+fi
+
+if [ "${#SUBJECT}" -gt 100 ]; then
+  echo "ERROR: Commit subject exceeds 100 characters (${#SUBJECT}):" >&2
+  echo "  $SUBJECT" >&2
+  exit 1
+fi
+
+PATTERN='^(feat|fix|perf|refactor|docs|test|chore|build|ci|style|revert)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*'
+if ! printf '%s\n' "$SUBJECT" | grep -Eq "$PATTERN"; then
+  cat >&2 <<EOF
+ERROR: Commit subject does not follow Conventional Commits:
+  $SUBJECT
+
+Expected format:
+  <type>(<scope>): <summary>
+
+Allowed types:
+  feat, fix, perf, refactor, docs, test, chore, build, ci, style, revert
+
+Examples:
+  feat(transfer): support multi-block clipboard file shuttle
+  fix(frame): advance w[0] block sequence monotonically
+  docs(transfer): document multi-block chunk alignment
+EOF
+  exit 1
+fi

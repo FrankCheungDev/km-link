@@ -1,0 +1,21 @@
+
+# <type>(<scope>): <summary>
+#
+# Use imperative, present-tense English (<= 72 chars recommended, 100 max):
+#   e.g. perf(transfer): stream multi-block 0xA3 chunks
+#
+# Allowed types:
+#   feat     New user-facing feature
+#   fix      Bug fix
+#   perf     Performance improvement
+#   refactor Code restructuring without behavior change
+#   docs     Documentation changes
+#   test     Tests and verification harness
+#   chore    Maintenance, tooling, or housekeeping
+#   build    Build scripts or packaging changes
+#   ci       CI workflow updates
+#   style    Formatting or whitespace changes
+#   revert   Revert a previous commit
+#
+# Suggested scopes:
+#   frame, transfer, transport, scsi, km, clipboard, ui, docs, ci, build, git

@@ -11,5 +11,43 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Validate commit messages
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
+            RANGE="${PR_BASE}..${PR_HEAD}"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            RANGE="${PUSH_BEFORE}..${PUSH_SHA}"
+          elif [ -n "$PUSH_SHA" ] && git rev-parse --verify "${PUSH_SHA}^" >/dev/null 2>&1; then
+            RANGE="${PUSH_SHA}^..${PUSH_SHA}"
+          else
+            RANGE=""
+          fi
+
+          if [ -n "$RANGE" ]; then
+            COMMITS="$(git rev-list "$RANGE")"
+          else
+            COMMITS="$(git rev-list -n 1 HEAD)"
+          fi
+
+          if [ -z "$COMMITS" ]; then
+            echo "No commits in range to validate."
+            exit 0
+          fi
+
+          TMP_MSG="$(mktemp)"
+          trap 'rm -f "$TMP_MSG"' EXIT
+          for sha in $COMMITS; do
+            echo "Validating commit $sha"
+            git log -1 --format=%B "$sha" > "$TMP_MSG"
+            ./.githooks/commit-msg "$TMP_MSG"
+          done
       - name: Build and verify KMLink
         run: ./verify.sh

@@ -45,3 +45,14 @@ There is no `Package.swift` or `.xcodeproj`. Always build and verify with the pr
 
 - Never commit binaries, `.app` bundles, `.dylib` interposers, raw `iokitlog` captures, personal `/Users/<name>` paths, real local filenames, hardware serials, or personal Developer ID / Team IDs.
 - Keep user-facing documentation updates synchronized between `README.md` (English) and `README.zh-CN.md` (Simplified Chinese).
+
+## Git Commit Convention
+
+- All new commits must follow **Conventional Commits**: `<type>[optional (<scope>)]: <summary>` (imperative, present-tense English; <= 72 chars recommended, <= 100 chars enforced).
+- Allowed types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `build`, `ci`, `style`, `revert`.
+- Typical scopes: `frame`, `transfer`, `transport`, `scsi`, `km`, `clipboard`, `ui`, `docs`, `ci`, `build`, `git`.
+- Enable the local hook and commit template once per clone:
+  ```bash
+  git config core.hooksPath .githooks && git config commit.template .gitmessage
+  ```
+- Format rules are enforced locally by `.githooks/commit-msg` and in GitHub Actions via `.github/workflows/ci.yml`.

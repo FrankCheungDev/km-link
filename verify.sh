@@ -33,6 +33,7 @@ fi
 
 echo "== 5. Syntax check helper scripts =="
 bash -n "$ROOT/build.sh" "$ROOT/install-local.sh" "$ROOT/verify.sh" \
+  "$ROOT/.githooks/commit-msg" \
   "$ROOT/tools/capture_login.sh" "$ROOT/tools/uninstall-original.sh"
 
 PY3="/Library/Developer/CommandLineTools/usr/bin/python3"

@@ -69,7 +69,7 @@ Summary of verified hardware behavior, OTi USB protocol findings, and implementa
   - Windows announces `CB_Format_File` + `NodeInfoList`.
   - Mac requests via `0x10` (`DownloadMultipleFile`, big-endian header fields with small sequential `session`/`fileID` values `101+` and UTF-16BE + NUL paths).
   - Windows replies with either `0x3A` (`MultipleFilePackage` containing LE `0xA3` + `0x37`) or standalone multi-block LE `0xA3` + standalone LE `0x37` + LE `0xA7` (observed on larger >2–4 MB files).
-  - Received files save to `~/Downloads/KMLink/` and are placed on `NSPasteboard` as file URLs so `⌘V` pastes the actual file in Finder.
+  - Received files save to the configured receive folder (default `~/Library/Caches/KMLink/ReceivedFiles`, switchable in Settings to `~/Downloads/KMLink` or a custom folder) and are placed on `NSPasteboard` as file URLs so `⌘V` pastes the actual file in Finder. Each saved file is stamped with `com.local.kmlink.receivedAt` xattr so retention auto-cleanup (default 24 hours; Off / 24h / 7d / 30d) measures receipt age rather than restored Windows timestamps, preserves `.part` and active clipboard files, and in custom folders only touches KMLink-tagged files.
 - **Known gaps**:
   - Windows → Mac non-ASCII filenames in clipboard file requests currently fail on the Windows peer with `ErrStr "No such file or directory"`.
   - Mac → Windows Finder cross-screen drag handoff (`Cmd_Get_Remote_Dragging_Info` + `finishLocalDragCleanly`) is implemented and covered by `--selftest`, but requires additional live desktop verification.

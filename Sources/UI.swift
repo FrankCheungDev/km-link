@@ -258,6 +258,7 @@ final class AppModel {
             }
         }
         node.setDownloadsDirectory(settings.downloadsDirectory)
+        node.setClipboardFileReceiveEnabled(clipboardEnabled && settings.clipboardReceiveEnabled)
         node.onFileReceived = { [weak self] url in
             guard let self else { return }
             self.appendLog("File received: \(url.lastPathComponent)")
@@ -410,6 +411,7 @@ final class AppModel {
         clipboardEnabled = value
         settings.clipboardEnabled = value
         clipboard.enabled = value
+        node.setClipboardFileReceiveEnabled(value && settings.clipboardReceiveEnabled)
         changed()
     }
 
@@ -454,11 +456,15 @@ final class AppModel {
             let files = self.pendingClipboardFiles
             self.pendingClipboardFiles = []
             guard !files.isEmpty else { return }
-            self.clipboard.applyRemoteFiles(files)
-            let names = files.map { $0.lastPathComponent }.joined(separator: ", ")
-            self.appendLog("On clipboard: \(names) — press ⌘V to paste")
-            Notifications.post(title: "File received",
-                               body: files.count == 1 ? "\(names) — 按 ⌘V 粘贴" : "\(files.count) 个文件 — 按 ⌘V 粘贴")
+            self.clipboard.applyRemoteFiles(files) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let names = files.map { $0.lastPathComponent }.joined(separator: ", ")
+                    self.appendLog("On clipboard: \(names) — press ⌘V to paste")
+                    Notifications.post(title: "File received",
+                                       body: files.count == 1 ? "\(names) — 按 ⌘V 粘贴" : "\(files.count) 个文件 — 按 ⌘V 粘贴")
+                }
+            }
         }
         timer.resume()
         clipboardFileTimer = timer
@@ -480,6 +486,7 @@ final class AppModel {
         node.setPeerPosition(settings.peerPosition)
         clipboard.sendEnabled = settings.clipboardSendEnabled
         clipboard.receiveEnabled = settings.clipboardReceiveEnabled
+        node.setClipboardFileReceiveEnabled(clipboardEnabled && settings.clipboardReceiveEnabled)
         if connected != nil {
             tuneOTIHIDMouse()
         }

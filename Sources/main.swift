@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 // MARK: - Self-test (--selftest)
 
@@ -1248,6 +1249,461 @@ private func runSelfTest() -> Int32 {
         try assertTrue(decoded39Slice?.sequence == 88 && decoded39Slice?.payload == xmlEnvelope,
                        "OTIFrame.decode must support non-zero startIndex 0x39 slice")
         print("PASS: Zero-copy sendFileDataChunk, buffer reuse zero-tail, & non-zero slice decode")
+
+        // 22. Clipboard file echo / third-party sync loop guards & pasteboard markers
+        try assertTrue(
+            USBLink.isPeerClipboardSyncCachePath(#"C:\Users\testuser\AppData\LocalLow\Tencent\WeType\Clipboard\1700000000000_d.png"#),
+            "WeType AppData\\LocalLow cache path must be filtered")
+        try assertTrue(
+            USBLink.isPeerClipboardSyncCachePath(#"C:\Users\testuser\AppData\LocalLow\OtherSync\1700000000123_d.jpg"#),
+            "AppData\\LocalLow <13-digit>_d.<img_ext> cache path must be filtered")
+        try assertTrue(
+            !USBLink.isPeerClipboardSyncCachePath(#"C:\Users\testuser\AppData\Local\Temp\shot_17000000000000.png"#)
+            && !USBLink.isPeerClipboardSyncCachePath(#"C:\Users\testuser\Documents\WXWork\image.png"#)
+            && !USBLink.isPeerClipboardSyncCachePath(#"C:\Users\testuser\Downloads\report.pdf"#),
+            "Legitimate Windows user/app paths must not be filtered")
+
+        let loopDir = FileManager.default.temporaryDirectory.appendingPathComponent("kmlink-loop-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: loopDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: loopDir) }
+
+        let loopMock = MockOTITransport()
+        let loopLink = USBLink(transport: loopMock)
+        loopLink.downloadsDirectory = loopDir
+        var loopReceived: [URL] = []
+        loopLink.onFileReceived = { loopReceived.append($0) }
+        try loopLink.start()
+        loopMock.incoming = [
+            OTIFrame(sequence: 1, payloadType: 0x01, payload: winLoginPayload).transferData(),
+            OTIFrame(sequence: 2, payloadType: 0xA1, payload: Data(winA1Bytes)).transferData()
+        ]
+        try loopLink.pump()
+        loopMock.sent.removeAll()
+
+        let samplePNG = Data((0..<4096).map { UInt8(($0 * 17 + 5) & 0xFF) })
+        var loopSeq: UInt32 = 100
+        func deliverClipFiles(_ files: [(path: String, data: Data)]) throws -> Int {
+            loopMock.sent.removeAll()
+            let announce = OTIXML.clipboardFilesPayload(
+                files: files.map { (path: $0.path, size: UInt64($0.data.count), createdAt: now, modifiedAt: now) }
+            )
+            loopSeq += 1
+            loopMock.incoming = [OTIFrame(sequence: loopSeq, payloadType: 0x39, payload: announce).transferData()]
+            try loopLink.pump()
+            let reqs = loopMock.sent.compactMap { OTIFrame.decode($0) }.filter { $0.payloadType == 0x10 }
+            if reqs.isEmpty { return 0 }
+            var replyFrames: [Data] = []
+            for (idx, req) in reqs.enumerated() where idx < files.count {
+                let p = req.payload
+                let sessBE = (UInt32(p[1]) << 24) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 8) | UInt32(p[4])
+                let fidBE = (UInt32(p[7]) << 24) | (UInt32(p[8]) << 16) | (UInt32(p[9]) << 8) | UInt32(p[10])
+                loopSeq += 1
+                replyFrames.append(OTIFrame(sequence: loopSeq, payloadType: 0xA3,
+                                            payload: winSubA3(fileID: fidBE, totalCount: 1, index: 1, data: files[idx].data)).transferData())
+                loopSeq += 1
+                replyFrames.append(OTIFrame(sequence: loopSeq, payloadType: 0xA7,
+                                            payload: winFinA7(sessionID: sessBE)).transferData())
+            }
+            loopMock.incoming = replyFrames
+            try loopLink.pump()
+            return reqs.count
+        }
+
+        // 22a. Disabled receive skips download completely
+        loopLink.clipboardFileReceiveEnabled = false
+        let reqDisabled = try deliverClipFiles([(path: #"C:\Users\testuser\Downloads\disabled.png"#, data: samplePNG)])
+        try assertTrue(reqDisabled == 0 && loopReceived.isEmpty,
+                       "clipboardFileReceiveEnabled=false must skip 0x10 download")
+        loopLink.clipboardFileReceiveEnabled = true
+
+        // 22b. WeType cache path skipped pre-download
+        let reqCache = try deliverClipFiles([(path: #"C:\Users\testuser\AppData\LocalLow\Tencent\WeType\1700000000000_d.png"#, data: samplePNG)])
+        try assertTrue(reqCache == 0 && loopReceived.isEmpty,
+                       "WeType LocalLow cache file must be skipped before 0x10 download")
+
+        // 22c. Generic unknown-tool bounce loop: Hop 0 saved once, Hop 1 dropped by SHA-256, Hop 2 skipped pre-download
+        let reqHop0 = try deliverClipFiles([(path: #"C:\Temp\SyncTool\snap1.png"#, data: samplePNG)])
+        try assertTrue(reqHop0 == 1
+                       && loopReceived.count == 1 && loopReceived[0].lastPathComponent == "snap1.png",
+                       "First legitimate file from unknown sync path must be received once")
+        let reqHop1 = try deliverClipFiles([(path: #"C:\Temp\SyncTool\snap2.png"#, data: samplePNG)])
+        try assertTrue(reqHop1 == 1
+                       && loopReceived.count == 1
+                       && !FileManager.default.fileExists(atPath: loopDir.appendingPathComponent("snap2.png").path)
+                       && !FileManager.default.fileExists(atPath: loopDir.appendingPathComponent("snap2.png.part").path),
+                       "Identical SHA-256 bounce must be dropped without saving file or firing onFileReceived")
+        let reqHop2 = try deliverClipFiles([(path: #"C:\Temp\SyncTool\snap3.png"#, data: samplePNG)])
+        try assertTrue(reqHop2 == 0 && loopReceived.count == 1,
+                       "Subsequent bounce of confirmed loop size must be skipped pre-download")
+
+        // 22d. Local clipboard change clears remote echo suppression so intentional re-copy works
+        loopLink.noteLocalClipboardChanged(fingerprints: [])
+        let reqAfterLocal = try deliverClipFiles([(path: #"C:\Users\testuser\Downloads\snap4.png"#, data: samplePNG)])
+        try assertTrue(reqAfterLocal == 1
+                       && loopReceived.count == 2 && loopReceived[1].lastPathComponent == "snap4.png",
+                       "Intentional re-copy after local clipboard change must succeed")
+
+        // 22e. Deleting saved file on disk allows re-download even without clipboard change
+        try FileManager.default.removeItem(at: loopReceived[1])
+        let reqAfterDelete = try deliverClipFiles([(path: #"C:\Users\testuser\Downloads\snap5.png"#, data: samplePNG)])
+        try assertTrue(reqAfterDelete == 1
+                       && loopReceived.count == 3 && loopReceived[2].lastPathComponent == "snap5.png",
+                       "Re-copy after deleting prior downloaded file must succeed")
+
+        // 22f. Local Mac clipboard fingerprint blocks Hop-0 bounce back from peer
+        let macPNG = Data((0..<2048).map { UInt8(($0 * 29 + 7) & 0xFF) })
+        loopLink.noteLocalClipboardChanged(fingerprints: [
+            USBLink.ClipboardFileFingerprint(sha256: USBLink.sha256(of: macPNG), fileExtension: "png", size: UInt64(macPNG.count))
+        ])
+        let countBeforeLocalEcho = loopReceived.count
+        _ = try deliverClipFiles([(path: #"C:\Temp\OtherTool\bounced.png"#, data: macPNG)])
+        try assertTrue(loopReceived.count == countBeforeLocalEcho
+                       && !FileManager.default.fileExists(atPath: loopDir.appendingPathComponent("bounced.png").path),
+                       "Peer bounce matching recent local Mac clipboard SHA-256 must be dropped")
+
+        // 22g. Two identical files selected in a single batch both succeed
+        let batchBytes = Data((0..<1024).map { UInt8(($0 * 7 + 2) & 0xFF) })
+        loopLink.noteLocalClipboardChanged(fingerprints: [])
+        let countBeforeBatch = loopReceived.count
+        let reqBatch = try deliverClipFiles([
+            (path: #"C:\Users\testuser\Downloads\batchA.png"#, data: batchBytes),
+            (path: #"C:\Users\testuser\Downloads\batchB.png"#, data: batchBytes)
+        ])
+        try assertTrue(reqBatch == 2 && loopReceived.count == countBeforeBatch + 2,
+                       "Identical files within the same multi-file batch must both be received")
+
+        // 22h. ClipboardSync remote write markers & idempotency (no changeCount bump on identical re-write)
+        let markerPB = NSPasteboard.withUniqueName()
+        defer { markerPB.releaseGlobally() }
+        let fileA = loopDir.appendingPathComponent("markerA.txt")
+        let fileB = loopDir.appendingPathComponent("markerB.txt")
+        try Data("A".utf8).write(to: fileA)
+        try Data("B".utf8).write(to: fileB)
+        markerPB.clearContents()
+        let probeItem = NSPasteboardItem()
+        probeItem.setString("probe", forType: .string)
+        if markerPB.writeObjects([probeItem]) {
+            let wroteFiles1 = ClipboardSync.writeRemoteFiles([fileA, fileB], to: markerPB)
+            let ccAfterFiles1 = markerPB.changeCount
+            let readBackFiles = USBLink.readFileURLs(from: markerPB).map { $0.standardizedFileURL.path }
+            try assertTrue(wroteFiles1
+                           && readBackFiles == [fileA.standardizedFileURL.path, fileB.standardizedFileURL.path]
+                           && (markerPB.types?.contains(ClipboardSync.autoGeneratedType) == true)
+                           && (markerPB.types?.contains(ClipboardSync.remoteOriginType) == true),
+                           "writeRemoteFiles must preserve multi-file URLs and attach AutoGenerated + remote markers (wrote=\(wroteFiles1) readBack=\(readBackFiles) types=\(String(describing: markerPB.types?.map(\.rawValue))))")
+            let wroteFiles2 = ClipboardSync.writeRemoteFiles([fileA, fileB], to: markerPB)
+            try assertTrue(!wroteFiles2 && markerPB.changeCount == ccAfterFiles1,
+                           "writeRemoteFiles must be idempotent and not bump changeCount for identical files")
+
+            let textMsg = WireMessage(type: MessageType.clipboard.rawValue, text: "idempotent-sync-text")
+            let wroteText1 = ClipboardSync.writeRemoteMessage(textMsg, to: markerPB)
+            let ccAfterText1 = markerPB.changeCount
+            try assertTrue(wroteText1
+                           && markerPB.string(forType: .string) == "idempotent-sync-text"
+                           && (markerPB.types?.contains(ClipboardSync.remoteOriginType) == true),
+                           "writeRemoteMessage must write text and attach remote marker")
+            let wroteText2 = ClipboardSync.writeRemoteMessage(textMsg, to: markerPB)
+            try assertTrue(!wroteText2 && markerPB.changeCount == ccAfterText1,
+                           "writeRemoteMessage must be idempotent and not bump changeCount for identical text")
+        }
+        print("PASS: Clipboard echo/loop guards & pasteboard markers")
+
+        // 23. Native CB_Format_DIB bidirectional image clipboard codec & USBLink flow
+        func makeAsymmetricPNG(topLeft: (UInt8, UInt8, UInt8),
+                               topRight: (UInt8, UInt8, UInt8),
+                               bottomLeft: (UInt8, UInt8, UInt8),
+                               bottomRight: (UInt8, UInt8, UInt8)) throws -> Data {
+            var rgba: [UInt8] = [
+                topLeft.0, topLeft.1, topLeft.2, 255,
+                topRight.0, topRight.1, topRight.2, 255,
+                bottomLeft.0, bottomLeft.1, bottomLeft.2, 255,
+                bottomRight.0, bottomRight.1, bottomRight.2, 255
+            ]
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            let cgImg: CGImage? = rgba.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(data: base, width: 2, height: 2,
+                                          bitsPerComponent: 8, bytesPerRow: 8,
+                                          space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
+                return ctx.makeImage()
+            }
+            guard let img = cgImg else {
+                throw NSError(domain: "KMLinkSelfTest", code: 230, userInfo: [NSLocalizedDescriptionKey: "failed to create test CGImage"])
+            }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.png" as CFString, 1, nil) else {
+                throw NSError(domain: "KMLinkSelfTest", code: 231, userInfo: [NSLocalizedDescriptionKey: "failed to create PNG dest"])
+            }
+            CGImageDestinationAddImage(dest, img, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw NSError(domain: "KMLinkSelfTest", code: 232, userInfo: [NSLocalizedDescriptionKey: "failed to finalize test PNG"])
+            }
+            return out as Data
+        }
+
+        // 23a. OTIDIB encode/decode pixel channel + bottom-up orientation round-trip
+        let dibPNG1 = try makeAsymmetricPNG(
+            topLeft: (255, 0, 0),
+            topRight: (0, 255, 0),
+            bottomLeft: (0, 0, 255),
+            bottomRight: (255, 255, 255))
+        guard let encodedDIB1 = OTIDIB.encode(from: dibPNG1) else {
+            throw NSError(domain: "KMLinkSelfTest", code: 233, userInfo: [NSLocalizedDescriptionKey: "OTIDIB.encode failed"])
+        }
+        try assertTrue(encodedDIB1.width == 2 && encodedDIB1.height == 2
+                       && encodedDIB1.dib.count == 56 && encodedDIB1.bmp.count == 70,
+                       "2x2 24-bit DIB must be 56B (40B header + 2*8B padded rows) and BMP 70B")
+        let dibBytes1 = [UInt8](encodedDIB1.dib)
+        try assertTrue(Array(dibBytes1[40..<46]) == [255, 0, 0, 255, 255, 255]
+                       && Array(dibBytes1[48..<54]) == [0, 0, 255, 0, 255, 0],
+                       "DIB rows must be bottom-up BGR (bottom=[blue,white], top=[red,green])")
+        let decodedFromRawDIB = OTIDIB.decodeToPNG(from: encodedDIB1.dib)
+        let decodedFromBMP = OTIDIB.decodeToPNG(from: encodedDIB1.bmp)
+        try assertTrue(decodedFromRawDIB?.width == 2 && decodedFromRawDIB?.height == 2
+                       && decodedFromRawDIB?.canonicalDIB == encodedDIB1.dib
+                       && decodedFromBMP?.canonicalDIB == encodedDIB1.dib,
+                       "OTIDIB.decodeToPNG must round-trip raw CF_DIB and BMP without flipping or swapping channels")
+
+        // 23b. CB_Format_DIB XML encode/decode round-trip
+        let dibAnnouncePayload = OTIXML.clipboardDIBPayload(
+            imageFilePath: #"C:\Users\testuser\AppData\Local\Temp\CBA1111"#,
+            bitmapImageFilePath: #"C:\Users\testuser\AppData\Local\Temp\CBA2222"#)
+        let parsedDIBInfo = OTIBridge.clipboardImage(from: dibAnnouncePayload)
+        try assertTrue(parsedDIBInfo?.formatType == "CB_Format_DIB"
+                       && parsedDIBInfo?.imageFilePath == #"C:\Users\testuser\AppData\Local\Temp\CBA1111"#
+                       && parsedDIBInfo?.bitmapImageFilePath == #"C:\Users\testuser\AppData\Local\Temp\CBA2222"#
+                       && OTIBridge.clipboardText(from: dibAnnouncePayload) == nil
+                       && OTIFileTransfer.parseNodeInfoList(dibAnnouncePayload).isEmpty,
+                       "CB_Format_DIB XML must parse cleanly without matching text or file-list parsers")
+
+        // 23c. Win -> Mac CB_Format_DIB RX + echo guards (DIB->DIB and DIB->Mac WeType PNG file)
+        let dibDownloadsDir = loopDir.appendingPathComponent("dib-downloads")
+        let dibCacheDir = loopDir.appendingPathComponent("dib-cache")
+        try FileManager.default.createDirectory(at: dibDownloadsDir, withIntermediateDirectories: true)
+        let dibMock = MockOTITransport()
+        let dibLink = USBLink(transport: dibMock)
+        dibLink.downloadsDirectory = dibDownloadsDir
+        dibLink.clipboardImageCacheDirectory = dibCacheDir
+        var dibReceivedPNGs: [Data] = []
+        var dibReceivedFiles: [URL] = []
+        dibLink.onClipboardImage = { dibReceivedPNGs.append($0) }
+        dibLink.onFileReceived = { dibReceivedFiles.append($0) }
+        try dibLink.start()
+        dibMock.incoming = [
+            OTIFrame(sequence: 1, payloadType: 0x01, payload: winLoginPayload).transferData(),
+            OTIFrame(sequence: 2, payloadType: 0xA1, payload: Data(winA1Bytes)).transferData()
+        ]
+        try dibLink.pump()
+        dibMock.sent.removeAll()
+
+        var dibSeq: UInt32 = 200
+        func deliverWinDIB(primary: Data, bitmap: Data?) throws -> Int {
+            dibMock.sent.removeAll()
+            let announce = OTIXML.clipboardDIBPayload(
+                imageFilePath: #"C:\Users\testuser\AppData\Local\Temp\CBA_primary_\#(dibSeq)"#,
+                bitmapImageFilePath: bitmap != nil ? #"C:\Users\testuser\AppData\Local\Temp\CBA_bitmap_\#(dibSeq)"# : nil)
+            dibSeq += 1
+            dibMock.incoming = [OTIFrame(sequence: dibSeq, payloadType: 0x39, payload: announce).transferData()]
+            try dibLink.pump()
+            let reqs = dibMock.sent.compactMap { OTIFrame.decode($0) }.filter { $0.payloadType == 0x10 }
+            if reqs.isEmpty { return 0 }
+            let payloads: [Data] = bitmap != nil ? [primary, bitmap!] : [primary]
+            var replies: [Data] = []
+            for (idx, req) in reqs.enumerated() where idx < payloads.count {
+                let p = req.payload
+                let sessBE = (UInt32(p[1]) << 24) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 8) | UInt32(p[4])
+                let fidBE = (UInt32(p[7]) << 24) | (UInt32(p[8]) << 16) | (UInt32(p[9]) << 8) | UInt32(p[10])
+                dibSeq += 1
+                replies.append(OTIFrame(sequence: dibSeq, payloadType: 0xA3,
+                                        payload: winSubA3(fileID: fidBE, totalCount: 1, index: 1, data: payloads[idx])).transferData())
+                dibSeq += 1
+                replies.append(OTIFrame(sequence: dibSeq, payloadType: 0xA7,
+                                        payload: winFinA7(sessionID: sessBE)).transferData())
+            }
+            dibMock.incoming = replies
+            try dibLink.pump()
+            return reqs.count
+        }
+
+        let dibReqCount1 = try deliverWinDIB(primary: encodedDIB1.dib, bitmap: encodedDIB1.bmp)
+        let downloadsAfterDIB = (try? FileManager.default.contentsOfDirectory(atPath: dibDownloadsDir.path)) ?? []
+        let winCleanupCmds = dibMock.sent.compactMap { OTIFrame.decode($0) }
+            .filter { $0.payloadType == 0x39 && OTIBridge.command(from: $0.payload) == OTIBridge.deleteSrcTempFile }
+            .compactMap { OTIBridge.deleteTempFilePath(from: $0.payload) }
+        try assertTrue(dibReqCount1 == 1 && dibReceivedPNGs.count == 1
+                       && OTIDIB.decodeToPNG(from: dibReceivedPNGs[0])?.canonicalDIB == encodedDIB1.dib
+                       && downloadsAfterDIB.isEmpty && dibReceivedFiles.isEmpty
+                       && winCleanupCmds.count == 2,
+                       "Win->Mac CB_Format_DIB must pull primary once, clean up both peer temp files, and never write to downloadsDirectory")
+
+        // Duplicate DIB from peer must be suppressed
+        _ = try deliverWinDIB(primary: encodedDIB1.dib, bitmap: nil)
+        try assertTrue(dibReceivedPNGs.count == 1, "Duplicate remote DIB must be suppressed")
+
+        // Third-party sync tool materializing that exact image into a Mac PNG file must not bounce back
+        try assertTrue(
+            USBLink.isLocalClipboardSyncCachePath("/Users/testuser/Library/Caches/WeType/1700000000001.png")
+            && USBLink.isLocalClipboardSyncCachePath("/Users/testuser/Library/Group Containers/com.tencent.wetype/clip.png")
+            && USBLink.isLocalClipboardSyncCachePath("/var/folders/aa/bb/T/1700000000001.png")
+            && !USBLink.isLocalClipboardSyncCachePath("/Users/testuser/Desktop/photo.png")
+            && !USBLink.isLocalClipboardSyncCachePath("/Users/testuser/Downloads/1700000000001.png"),
+            "isLocalClipboardSyncCachePath must match local sync-cache files without matching user folders")
+        let macSyncEchoFile = loopDir.appendingPathComponent("sync-remote-echo.png")
+        try dibReceivedPNGs[0].write(to: macSyncEchoFile)
+        dibMock.sent.removeAll()
+        let bouncedFile = try dibLink.sendClipboardFiles([macSyncEchoFile], suppressRemoteDIBEcho: true)
+        try assertTrue(!bouncedFile && dibMock.sent.isEmpty,
+                       "Local PNG file matching active remote DIB pixel hash must not bounce back as CB_Format_File")
+
+        // 23d. Mac -> Win sendClipboardImage + 0x10 download pull + Cmd_Delete_Src_Temp_File + echo suppression
+        let dibPNG2 = try makeAsymmetricPNG(
+            topLeft: (255, 255, 0),
+            topRight: (0, 255, 255),
+            bottomLeft: (255, 0, 255),
+            bottomRight: (0, 0, 0))
+        guard let encodedDIB2 = OTIDIB.encode(from: dibPNG2) else {
+            throw NSError(domain: "KMLinkSelfTest", code: 234, userInfo: [NSLocalizedDescriptionKey: "OTIDIB.encode 2 failed"])
+        }
+        dibMock.sent.removeAll()
+        let sentDIB2 = try dibLink.sendClipboardImage(dibPNG2)
+        let txDIBFrames = dibMock.sent.compactMap { OTIFrame.decode($0) }.filter { $0.payloadType == 0x39 }
+        guard let txDIBInfo = txDIBFrames.first.flatMap({ OTIBridge.clipboardImage(from: $0.payload) }) else {
+            throw NSError(domain: "KMLinkSelfTest", code: 235, userInfo: [NSLocalizedDescriptionKey: "sendClipboardImage did not emit valid CB_Format_DIB"])
+        }
+        let localDIBPath = OTIFileTransfer.decodeMacPeerPath(txDIBInfo.imageFilePath)
+        let localBMPPath = OTIFileTransfer.decodeMacPeerPath(txDIBInfo.bitmapImageFilePath ?? "")
+        let stagedDIBBytes = try Data(contentsOf: URL(fileURLWithPath: localDIBPath))
+        let stagedBMPBytes = try Data(contentsOf: URL(fileURLWithPath: localBMPPath))
+        try assertTrue(sentDIB2 && txDIBFrames.count == 1
+                       && txDIBInfo.imageFilePath.hasPrefix("/\\")
+                       && (txDIBInfo.bitmapImageFilePath?.hasPrefix("/\\") == true)
+                       && stagedDIBBytes == encodedDIB2.dib && stagedBMPBytes == encodedDIB2.bmp,
+                       "sendClipboardImage must emit OTi /\\ backslash paths and stage exact DIB + BMP files")
+
+        // Windows converts '\' -> '/' (yielding //...) when pulling the staged DIB via little-endian 0x10
+        dibMock.sent.removeAll()
+        let winMappedPath = txDIBInfo.imageFilePath.replacingOccurrences(of: "\\", with: "/")
+        let dibReqPathBytes = winMappedPath.data(using: .utf16LittleEndian)!
+        var winPullReq = Data([0x10, 0x99, 0x00, 0x00, 0x00, 0x01, 0x00, 0x9A, 0x00, 0x00, 0x00])
+        winPullReq.append(UInt8(dibReqPathBytes.count & 0xFF))
+        winPullReq.append(UInt8(dibReqPathBytes.count >> 8))
+        winPullReq.append(dibReqPathBytes)
+        dibSeq += 1
+        dibMock.incoming = [OTIFrame(sequence: dibSeq, payloadType: 0x10, payload: winPullReq).transferData()]
+        try dibLink.pump()
+        while try dibLink.stepOutgoingTransfer() {}
+        let pulledFrames = decodeSentFrames(dibMock.sent)
+        let pulledData = pulledFrames.filter { $0.payloadType == 0xA3 }
+            .compactMap { OTIFileTransfer.parseFileData($0.payload)?.data }
+            .reduce(Data(), +)
+        try assertTrue(pulledFrames.map(\.payloadType) == [0xA1, 0xA3, 0x37, 0xA7]
+                       && pulledData == encodedDIB2.dib,
+                       "0x10 pull of staged DIB must stream exact CF_DIB bytes via 0xA1/0xA3/0x37/0xA7 (got=\(pulledFrames.map(\.payloadType)) bytes=\(pulledData.count))")
+
+        // Windows Cmd_Delete_Src_Temp_File cleans up staged DIB file, but ignores unrelated files
+        let innocentFile = loopDir.appendingPathComponent("do-not-delete.txt")
+        try Data("keep".utf8).write(to: innocentFile)
+        dibSeq += 1
+        let delStaged = OTIFrame(sequence: dibSeq, payloadType: 0x39,
+                                 payload: OTIXML.deleteSrcTempFilePayload(path: txDIBInfo.imageFilePath)).transferData()
+        dibSeq += 1
+        let delInnocent = OTIFrame(sequence: dibSeq, payloadType: 0x39,
+                                   payload: OTIXML.deleteSrcTempFilePayload(path: OTIFileTransfer.encodeMacPeerPath(innocentFile.path))).transferData()
+        dibMock.incoming = [delStaged, delInnocent]
+        try dibLink.pump()
+        try assertTrue(!FileManager.default.fileExists(atPath: localDIBPath)
+                       && FileManager.default.fileExists(atPath: localBMPPath)
+                       && FileManager.default.fileExists(atPath: innocentFile.path),
+                       "Cmd_Delete_Src_Temp_File must only remove the named staged clipboard image file")
+
+        // Local sync tool (e.g. WeType on Mac) bouncing our JUST-SENT Mac image onto
+        // Mac pasteboard as a file-url must NOT overwrite Windows's CF_DIB clipboard!
+        let localDIBEchoFile = loopDir.appendingPathComponent("reencoded-local-echo.png")
+        try dibPNG2.write(to: localDIBEchoFile)
+        dibMock.sent.removeAll()
+        let bouncedLocalDIB = try dibLink.sendClipboardFiles([localDIBEchoFile], suppressRemoteDIBEcho: true)
+        try assertTrue(!bouncedLocalDIB && dibMock.sent.isEmpty,
+                       "Local PNG file matching recent local DIB pixel hash must not overwrite Windows CF_DIB with CB_Format_File")
+        let cacheBounceFile = loopDir.appendingPathComponent("1700000000002.png")
+        try dibPNG1.write(to: cacheBounceFile)
+        dibMock.sent.removeAll()
+        let bouncedCacheFile = try dibLink.sendClipboardFiles([cacheBounceFile], suppressRemoteDIBEcho: true)
+        try assertTrue(!bouncedCacheFile && dibMock.sent.isEmpty,
+                       "Local clipboard-sync cache PNG file must be skipped on automatic clipboard sync")
+
+        // Peer bouncing the Mac-copied image back as DIB or PNG file must be ignored
+        let countBeforeEcho2 = dibReceivedPNGs.count
+        _ = try deliverWinDIB(primary: encodedDIB2.dib, bitmap: nil)
+        try assertTrue(dibReceivedPNGs.count == countBeforeEcho2,
+                       "Windows echoing our own Mac DIB back must be suppressed")
+
+        dibMock.sent.removeAll()
+        let bounceFileAnnounce = OTIXML.clipboardFilesPayload(files: [
+            (path: #"C:\Temp\Bounce\copied.png"#, size: UInt64(dibPNG2.count), createdAt: now, modifiedAt: now)
+        ])
+        dibSeq += 1
+        dibMock.incoming = [OTIFrame(sequence: dibSeq, payloadType: 0x39, payload: bounceFileAnnounce).transferData()]
+        try dibLink.pump()
+        if let bounceReq = dibMock.sent.compactMap({ OTIFrame.decode($0) }).first(where: { $0.payloadType == 0x10 }) {
+            let p = bounceReq.payload
+            let sessBE = (UInt32(p[1]) << 24) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 8) | UInt32(p[4])
+            let fidBE = (UInt32(p[7]) << 24) | (UInt32(p[8]) << 16) | (UInt32(p[9]) << 8) | UInt32(p[10])
+            dibSeq += 1
+            let fA3 = OTIFrame(sequence: dibSeq, payloadType: 0xA3,
+                               payload: winSubA3(fileID: fidBE, totalCount: 1, index: 1, data: dibPNG2)).transferData()
+            dibSeq += 1
+            let fA7 = OTIFrame(sequence: dibSeq, payloadType: 0xA7,
+                               payload: winFinA7(sessionID: sessBE)).transferData()
+            dibMock.incoming = [fA3, fA7]
+            try dibLink.pump()
+        }
+        try assertTrue(dibReceivedFiles.isEmpty
+                       && !FileManager.default.fileExists(atPath: dibDownloadsDir.appendingPathComponent("copied.png").path),
+                       "Hop-0 CB_Format_File bounce of exact Mac PNG image must be suppressed")
+
+        // 23e. ClipboardSync remote PNG pasteboard write markers & idempotency
+        markerPB.clearContents()
+        let imgProbe = NSPasteboardItem()
+        imgProbe.setString("probe-img", forType: .string)
+        if markerPB.writeObjects([imgProbe]) {
+            let imgMsg = WireMessage(type: MessageType.clipboard.rawValue, png: dibPNG1)
+            let wroteImg1 = ClipboardSync.writeRemoteMessage(imgMsg, to: markerPB)
+            let ccAfterImg1 = markerPB.changeCount
+            try assertTrue(wroteImg1
+                           && markerPB.data(forType: .png) == dibPNG1
+                           && (markerPB.types?.contains(.tiff) == true)
+                           && (markerPB.types?.contains(ClipboardSync.autoGeneratedType) == true)
+                           && (markerPB.types?.contains(ClipboardSync.remoteOriginType) == true),
+                           "writeRemoteMessage(png) must write PNG + TIFF and attach AutoGenerated + remote markers")
+            let wroteImg2 = ClipboardSync.writeRemoteMessage(imgMsg, to: markerPB)
+            try assertTrue(!wroteImg2 && markerPB.changeCount == ccAfterImg1,
+                           "writeRemoteMessage(png) must be idempotent and not bump changeCount for identical PNG")
+
+            // WeChat chat-bubble image copy (file-url + tiff + WeChat_RichEdit_Format) must capture as image, not filePaths
+            let chatImgFile = loopDir.appendingPathComponent("chat-bubble-copy.png")
+            try dibPNG2.write(to: chatImgFile)
+            markerPB.clearContents()
+            _ = markerPB.writeObjects([chatImgFile as NSURL])
+            markerPB.addTypes([.tiff, ClipboardSync.weChatRichEditType], owner: nil)
+            markerPB.setData(NSImage(data: dibPNG2)?.tiffRepresentation ?? Data([1, 2, 3]), forType: .tiff)
+            markerPB.setData(Data([1]), forType: ClipboardSync.weChatRichEditType)
+            let capturedChatImg = ClipboardSync.capture(from: markerPB)
+            try assertTrue(capturedChatImg?.filePaths == nil && capturedChatImg?.png == dibPNG2,
+                           "WeChat chat-bubble static image copy must capture as PNG image for CB_Format_DIB")
+
+            // Ordinary Finder copy of the same PNG (without WeChat_RichEdit_Format) must keep filePaths
+            markerPB.clearContents()
+            _ = markerPB.writeObjects([chatImgFile as NSURL])
+            let capturedFinderPNG = ClipboardSync.capture(from: markerPB)
+            try assertTrue(capturedFinderPNG?.filePaths == [chatImgFile.path] && capturedFinderPNG?.png == nil,
+                           "Finder copy of PNG file must still capture as filePaths for CB_Format_File")
+        }
+
+        dibLink.stop()
+        try assertTrue(!FileManager.default.fileExists(atPath: localBMPPath),
+                       "USBLink.stop() must remove remaining staged clipboard DIB cache files")
+        print("PASS: Bidirectional CB_Format_DIB image clipboard & echo guards")
 
         print("ALL SELFTESTS PASSED")
         return 0

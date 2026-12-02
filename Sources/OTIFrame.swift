@@ -440,6 +440,47 @@ public enum OTIXML {
         return envelope(inner)
     }
 
+    /// Encodes a `CB_Format_DIB` clipboard image announcement matching the
+    /// live Windows GO! Bridge schema (`CP_Content_ImageFile` + optional
+    /// `CP_Content_Bitmap_ImageFile`, UTF-16LE hex paths without trailing NUL).
+    public static func clipboardDIBPayload(imageFilePath: String,
+                                           bitmapImageFilePath: String? = nil) -> Data {
+        func utf16LEHex(_ text: String) -> String {
+            let data = text.data(using: .utf16LittleEndian) ?? Data()
+            return data.map { String(format: "%02X", $0) }.joined()
+        }
+        var parts = [
+            "<OTIMSG><Param_Clipboard_Info_2><OTIMSG>",
+            "<CB_Format_Type>CB_Format_DIB</CB_Format_Type>",
+            "<CP_Content_ImageFile>\(utf16LEHex(imageFilePath))</CP_Content_ImageFile>"
+        ]
+        if let bitmapPath = bitmapImageFilePath, !bitmapPath.isEmpty {
+            parts.append("<CP_Content_Bitmap_ImageFile>\(utf16LEHex(bitmapPath))</CP_Content_Bitmap_ImageFile>")
+        }
+        parts.append(contentsOf: [
+            "</OTIMSG></Param_Clipboard_Info_2>",
+            "<NP_Cmd>Cmd_Transfer_Clipboard</NP_Cmd>",
+            "<NP_Up_Notice_NamePipe_Name>\\\\.\\pipe\\OTI_ClipboardAgent</NP_Up_Notice_NamePipe_Name>",
+            "</OTIMSG>"
+        ])
+        return envelope(parts.joined())
+    }
+
+    /// Encodes a `Cmd_Delete_Src_Temp_File` request so the peer can clean up a
+    /// temporary `CB_Format_DIB` staging file once downloaded.
+    public static func deleteSrcTempFilePayload(path: String) -> Data {
+        let data = path.data(using: .utf16LittleEndian) ?? Data()
+        let hex = data.map { String(format: "%02X", $0) }.joined()
+        let inner = [
+            "<OTIMSG>",
+            "<NP_Cmd>Cmd_Delete_Src_Temp_File</NP_Cmd>",
+            "<NP_Up_Notice_NamePipe_Name>\\\\.\\pipe\\OTI_ClipboardAgent</NP_Up_Notice_NamePipe_Name>",
+            "<Param_Temp_File_Path_Unicode>\(hex)</Param_Temp_File_Path_Unicode>",
+            "</OTIMSG>"
+        ].joined()
+        return envelope(inner)
+    }
+
     /// Reply to `Cmd_Notify_KM_Switch_To_Remote`.
     ///
     /// The original `CKMEvent::ProcessSwitchToRemoteCmd` reads the live CapsLock
@@ -664,6 +705,18 @@ public final class OTISession {
         _ files: [(path: String, size: UInt64, createdAt: Date, modifiedAt: Date)]
     ) throws {
         try sendFrame(payloadType: 0x39, payload: OTIXML.clipboardFilesPayload(files: files))
+    }
+
+    public func sendClipboardDIB(imageFilePath: String, bitmapImageFilePath: String? = nil) throws {
+        try sendFrame(
+            payloadType: 0x39,
+            payload: OTIXML.clipboardDIBPayload(
+                imageFilePath: imageFilePath,
+                bitmapImageFilePath: bitmapImageFilePath))
+    }
+
+    public func sendDeleteSrcTempFile(path: String) throws {
+        try sendFrame(payloadType: 0x39, payload: OTIXML.deleteSrcTempFilePayload(path: path))
     }
 
     public func sendSwitchAcknowledge() throws {

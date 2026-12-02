@@ -132,6 +132,10 @@ final class LinkNode {
             let message = WireMessage(type: MessageType.clipboard.rawValue, text: text)
             DispatchQueue.main.async { self?.onMessage?(message) }
         }
+        usb.onClipboardImage = { [weak self] png in
+            let message = WireMessage(type: MessageType.clipboard.rawValue, png: png)
+            DispatchQueue.main.async { self?.onMessage?(message) }
+        }
         usb.onKMSwitch = { [weak self] command in
             DispatchQueue.main.async {
                 self?.onLog?("USB KM event: \(command)")
@@ -395,6 +399,22 @@ final class LinkNode {
         }
     }
 
+    /// Controls whether clipboard file announcements from the peer are downloaded.
+    func setClipboardFileReceiveEnabled(_ enabled: Bool) {
+        usbQueue.async { [weak self] in
+            self?.usb.clipboardFileReceiveEnabled = enabled
+        }
+    }
+
+    /// Informs USBLink of local clipboard changes and content fingerprints so
+    /// third-party clipboard sync tools cannot bounce the same files/images back
+    /// into a download loop.
+    func noteLocalClipboardChanged(fingerprints: [USBLink.ClipboardFileFingerprint]) {
+        usbQueue.async { [weak self] in
+            self?.usb.noteLocalClipboardChanged(fingerprints: fingerprints)
+        }
+    }
+
     var onFileReceived: ((URL) -> Void)? {
         didSet {
             usbQueue.async { [weak self] in
@@ -420,17 +440,37 @@ final class LinkNode {
         }
     }
 
-    func sendFilesViaClipboard(_ urls: [URL]) {
+    func sendFilesViaClipboard(_ urls: [URL], fromClipboardSync: Bool = false) {
         let fileURLs = urls.filter { $0.isFileURL }
         guard !fileURLs.isEmpty else { return }
         usbQueue.async { [weak self] in
             do {
-                try self?.usb.sendClipboardFiles(fileURLs)
-                DispatchQueue.main.async {
-                    self?.onLog?("Copied \(fileURLs.count) file(s) to USB clipboard (Ctrl+V on Windows)")
+                let sent = try self?.usb.sendClipboardFiles(
+                    fileURLs,
+                    suppressRemoteDIBEcho: fromClipboardSync) ?? false
+                if sent {
+                    DispatchQueue.main.async {
+                        self?.onLog?("Copied \(fileURLs.count) file(s) to USB clipboard (Ctrl+V on Windows)")
+                    }
                 }
             } catch {
                 DispatchQueue.main.async { self?.onLog?("USB clipboard files send failed: \(error)") }
+            }
+        }
+    }
+
+    func sendImageViaClipboard(_ imageData: Data) {
+        guard !imageData.isEmpty else { return }
+        usbQueue.async { [weak self] in
+            do {
+                let sent = try self?.usb.sendClipboardImage(imageData) ?? false
+                if sent {
+                    DispatchQueue.main.async {
+                        self?.onLog?("Copied image to USB clipboard (Ctrl+V on Windows)")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { self?.onLog?("USB clipboard image send failed: \(error)") }
             }
         }
     }
@@ -486,7 +526,19 @@ final class LinkNode {
     func send(_ message: WireMessage) {
         if message.type == MessageType.clipboard.rawValue {
             if let filePaths = message.filePaths, !filePaths.isEmpty {
-                sendFilesViaClipboard(filePaths.map { URL(fileURLWithPath: $0) })
+                sendFilesViaClipboard(filePaths.map { URL(fileURLWithPath: $0) }, fromClipboardSync: true)
+                return
+            }
+            if let text = message.text, !text.isEmpty {
+                usbQueue.async { [weak self] in
+                    do { try self?.usb.sendClipboard(text) } catch {
+                        DispatchQueue.main.async { self?.onLog?("USB clipboard send failed: \(error)") }
+                    }
+                }
+                return
+            }
+            if let imageData = message.png ?? message.tiff, !imageData.isEmpty {
+                sendImageViaClipboard(imageData)
                 return
             }
             if let text = message.text {
@@ -497,6 +549,7 @@ final class LinkNode {
                 }
                 return
             }
+            return
         }
         if message.type == MessageType.km.rawValue, let km = message.km {
             if km.kind == "mouseMoved" || km.kind == "mouseDragged" {

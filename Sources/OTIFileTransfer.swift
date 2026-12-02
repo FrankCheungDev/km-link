@@ -97,12 +97,25 @@ public enum OTIFileTransfer {
                            attributes: attributes)
     }
 
+    /// Formats a local macOS POSIX path (`/Users/...`) into OTi's Mac -> Windows
+    /// wire path (`/\Users\...`) so Windows GO! Bridge can extract the filename
+    /// via `\` and map the leading `/` to the Mac root volume in `0x10`.
+    public static func encodeMacPeerPath(_ path: String) -> String {
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        return "/" + normalized.replacingOccurrences(of: "/", with: "\\")
+    }
+
+    /// Normalizes a Mac path echoed back by Windows (`/\Users\...` or `//Users/...`)
+    /// into a standard local POSIX path (`/Users/...`).
+    public static func decodeMacPeerPath(_ path: String) -> String {
+        normalize(path)
+    }
+
     /// Build the 824-byte NodeInfo blob for one file.
     public static func encodeNodeInfo(path: String, size: UInt64,
                                       createdAt: Date = Date(), modifiedAt: Date = Date()) -> Data {
         var bytes = [UInt8](repeating: 0, count: nodeInfoSize)
-        let normalized = path.hasPrefix("/") ? path : "/" + path
-        let otiPath = "/" + normalized.replacingOccurrences(of: "/", with: "\\")
+        let otiPath = encodeMacPeerPath(path)
         let ascii = Array(otiPath.utf8.prefix(255))
         bytes.replaceSubrange(0..<ascii.count, with: ascii)
 

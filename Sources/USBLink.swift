@@ -4,9 +4,22 @@
 
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 public final class USBLink {
+    public struct ClipboardFileFingerprint: Equatable {
+        public let sha256: Data
+        public let fileExtension: String
+        public let size: UInt64
+
+        public init(sha256: Data, fileExtension: String, size: UInt64) {
+            self.sha256 = sha256
+            self.fileExtension = fileExtension.lowercased()
+            self.size = size
+        }
+    }
+
     public enum State: Equatable {
         case idle
         case connecting
@@ -19,6 +32,7 @@ public final class USBLink {
     public var onState: ((State) -> Void)?
     public var onPeerOnlineChanged: ((Bool) -> Void)?
     public var onClipboard: ((String) -> Void)?
+    public var onClipboardImage: ((Data) -> Void)?
     public var onKMSwitch: ((String) -> Void)?
     public var onKMSwitchToLocal: ((KMSwitchMoveOutInfo) -> Void)?
     public var onKMRemoteEnded: ((KMSwitchMoveInInfo?) -> Void)?
@@ -46,22 +60,67 @@ public final class USBLink {
         .urls(for: .downloadsDirectory, in: .userDomainMask).first?
         .appendingPathComponent("KMLink", isDirectory: true)
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/KMLink")
+    /// Temp staging directory for Mac -> Windows `CB_Format_DIB` clipboard images.
+    public var clipboardImageCacheDirectory: URL = FileManager.default
+        .urls(for: .cachesDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("KMLink/Clipboard", isDirectory: true)
+        ?? FileManager.default.temporaryDirectory.appendingPathComponent("KMLink-Clipboard", isDirectory: true)
+    /// Controls whether incoming `Cmd_Transfer_Clipboard` (`CB_Format_File` / `CB_Format_DIB`)
+    /// announcements are automatically downloaded.
+    public var clipboardFileReceiveEnabled: Bool = true
+
+    private enum IncomingKind {
+        case file
+        case clipboardDIB(cleanupPaths: [String])
+    }
 
     private struct IncomingFile {
+        let kind: IncomingKind
         let handle: FileHandle
         let temporaryURL: URL
         let finalURL: URL
         let expectedSize: UInt64
         let totalChunks: UInt32
+        let batchID: UInt64
+        let sourcePath: String
+        var hasher: SHA256
         var received: UInt64
         var receivedData: Bool
         var createdAt: Date?
         var modifiedAt: Date?
     }
 
+    private struct ActiveRemoteClipboardFile {
+        let sha256: Data
+        let fileExtension: String
+        let size: UInt64
+        let finalURL: URL
+        let batchID: UInt64
+        let receivedAt: Date
+    }
+
+    private struct RecentLocalClipboardItem {
+        let sha256: Data
+        let fileExtension: String
+        let size: UInt64
+        let recordedAt: Date
+    }
+
+    private static let activeRemoteEchoWindow: TimeInterval = 600
+    private static let recentLocalEchoWindow: TimeInterval = 20
+    private static let suppressedEchoSizeWindow: TimeInterval = 30
+    private static let maxLocalHashFileBytes: UInt64 = 32 * 1024 * 1024
+
     private var incomingFiles: [UInt32: IncomingFile] = [:]
     private var requestedNodes: [UInt32: OTIFileNode] = [:]
     private var failedFileIDs: Set<UInt32> = []
+    private var incomingBatchCounter: UInt64 = 0
+    private var activeRemoteClipboardFiles: [ActiveRemoteClipboardFile] = []
+    private var recentLocalClipboardItems: [RecentLocalClipboardItem] = []
+    private var activeRemoteDIBHashes: [(sha256: Data, receivedAt: Date)] = []
+    private var recentLocalDIBHashes: [(sha256: Data, recordedAt: Date)] = []
+    private var stagedClipboardImageFiles: [URL] = []
+    private var suppressedEchoSizes: [UInt64: Date] = [:]
     private var outgoingTransfers: [OutgoingTransfer] = []
     private static let outgoingChunkBackoffs: [TimeInterval] = [0.12, 0.25, 0.45, 0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -220,6 +279,23 @@ public final class USBLink {
 
     public func stop() {
         clearAllOutgoingTransfers(errorReason: nil)
+        for (_, incoming) in incomingFiles {
+            try? incoming.handle.close()
+            try? FileManager.default.removeItem(at: incoming.temporaryURL)
+        }
+        incomingFiles.removeAll()
+        requestedNodes.removeAll()
+        failedFileIDs.removeAll()
+        activeRemoteClipboardFiles.removeAll()
+        recentLocalClipboardItems.removeAll()
+        activeRemoteDIBHashes.removeAll()
+        recentLocalDIBHashes.removeAll()
+        suppressedEchoSizes.removeAll()
+        for url in stagedClipboardImageFiles {
+            try? FileManager.default.removeItem(at: url)
+            allowedDownloadPaths.remove(url.standardizedFileURL.path)
+        }
+        stagedClipboardImageFiles.removeAll()
         session.releaseStagingBuffer()
         clearPendingSwitch()
         peerHandlesSwitchAck = false
@@ -749,15 +825,238 @@ public final class USBLink {
         }
     }
 
-    public func sendClipboardFiles(_ urls: [URL]) throws {
-        guard state == .connected else { return }
+    @discardableResult
+    public func sendClipboardFiles(_ urls: [URL], suppressRemoteDIBEcho: Bool = true) throws -> Bool {
+        guard state == .connected else { return false }
         let entries = Self.collectFileEntries(from: urls)
-        guard !entries.isEmpty else { return }
-        for entry in entries {
-            allowedDownloadPaths.insert(URL(fileURLWithPath: entry.path).standardizedFileURL.path)
+        guard !entries.isEmpty else { return false }
+
+        // If a third-party sync tool (e.g. WeType on Mac) materialized an image
+        // we just received from Windows or just sent from Mac via `CB_Format_DIB`
+        // into a local cache PNG file and placed it on the Mac pasteboard, skip
+        // sending `CB_Format_File` so it cannot overwrite Windows's native `CF_DIB`
+        // clipboard with a virtual file reference.
+        let now = Date()
+        pruneClipboardEchoState(now: now)
+        if suppressRemoteDIBEcho, entries.count == 1 {
+            let entry = entries[0]
+            let fileURL = URL(fileURLWithPath: entry.path)
+            if Self.isLocalClipboardSyncCachePath(entry.path) {
+                onLog?("USB TX skipped (local clipboard-sync cache): \(fileURL.lastPathComponent)")
+                return false
+            }
+            if !activeRemoteDIBHashes.isEmpty || !recentLocalDIBHashes.isEmpty {
+                let ext = fileURL.pathExtension.lowercased()
+                let imageExts: Set<String> = ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "gif"]
+                if imageExts.contains(ext), entry.size > 0, entry.size <= 16 * 1024 * 1024,
+                   let raw = try? Data(contentsOf: fileURL),
+                   let encoded = OTIDIB.encode(from: raw) {
+                    let dibHash = Self.sha256(of: encoded.dib)
+                    if activeRemoteDIBHashes.contains(where: { $0.sha256 == dibHash }) {
+                        onLog?("USB TX skipped (clipboard image echo of active remote DIB): \(fileURL.lastPathComponent)")
+                        return false
+                    }
+                    if recentLocalDIBHashes.contains(where: { $0.sha256 == dibHash }) {
+                        onLog?("USB TX skipped (clipboard image echo of recent local DIB): \(fileURL.lastPathComponent)")
+                        return false
+                    }
+                }
+            }
         }
+
+        var fingerprints: [ClipboardFileFingerprint] = []
+        for entry in entries {
+            let fileURL = URL(fileURLWithPath: entry.path)
+            allowedDownloadPaths.insert(fileURL.standardizedFileURL.path)
+            if entry.size <= Self.maxLocalHashFileBytes,
+               let digest = Self.sha256(ofFileAt: fileURL, maxBytes: Self.maxLocalHashFileBytes) {
+                fingerprints.append(ClipboardFileFingerprint(
+                    sha256: digest,
+                    fileExtension: fileURL.pathExtension,
+                    size: entry.size))
+            }
+        }
+        noteLocalClipboardChanged(fingerprints: fingerprints)
         try session.sendClipboardFiles(entries)
-        onLog?("USB TX: clipboard files (\(entries.count) file(s))")
+        let summary = entries.prefix(3).map { entry -> String in
+            let name = URL(fileURLWithPath: entry.path).lastPathComponent
+            return "\(name) (\(entry.size)B)"
+        }.joined(separator: ", ")
+        let suffix = entries.count > 3 ? ", …" : ""
+        onLog?("USB TX: clipboard files (\(entries.count) file(s): \(summary)\(suffix))")
+        return true
+    }
+
+    /// Stages a macOS clipboard image (PNG/TIFF/etc.) as Windows `CF_DIB` + BMP
+    /// cache files and announces `CB_Format_DIB` so the Windows peer can pull it
+    /// via `0x10` and paste natively into any image-capable Windows app.
+    @discardableResult
+    public func sendClipboardImage(_ imageData: Data) throws -> Bool {
+        guard state == .connected, !imageData.isEmpty else { return false }
+        guard let encoded = OTIDIB.encode(from: imageData) else {
+            onLog?("USB TX: clipboard DIB skipped (could not decode \(imageData.count)B image)")
+            return false
+        }
+        let now = Date()
+        let dibHash = Self.sha256(of: encoded.dib)
+        pruneClipboardEchoState(now: now)
+        if activeRemoteDIBHashes.contains(where: { $0.sha256 == dibHash }) {
+            onLog?("USB TX: clipboard DIB skipped (echo of active remote DIB)")
+            return false
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: clipboardImageCacheDirectory, withIntermediateDirectories: true)
+        let token = UUID().uuidString.lowercased()
+        let dibURL = clipboardImageCacheDirectory.appendingPathComponent("CBA\(token)_dib")
+        let bmpURL = clipboardImageCacheDirectory.appendingPathComponent("CBA\(token)_bmp")
+        try encoded.dib.write(to: dibURL, options: .atomic)
+        try encoded.bmp.write(to: bmpURL, options: .atomic)
+
+        allowedDownloadPaths.insert(dibURL.standardizedFileURL.path)
+        allowedDownloadPaths.insert(bmpURL.standardizedFileURL.path)
+        stagedClipboardImageFiles.append(contentsOf: [dibURL, bmpURL])
+        while stagedClipboardImageFiles.count > 8 {
+            let stale = stagedClipboardImageFiles.removeFirst()
+            try? fm.removeItem(at: stale)
+            allowedDownloadPaths.remove(stale.standardizedFileURL.path)
+        }
+
+        var localFingerprints: [ClipboardFileFingerprint] = []
+        if imageData.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            localFingerprints.append(ClipboardFileFingerprint(
+                sha256: Self.sha256(of: imageData),
+                fileExtension: "png",
+                size: UInt64(imageData.count)))
+        }
+        noteLocalClipboardChanged(fingerprints: localFingerprints)
+        recentLocalDIBHashes.append((sha256: dibHash, recordedAt: now))
+        if recentLocalDIBHashes.count > 16 {
+            recentLocalDIBHashes.removeFirst(recentLocalDIBHashes.count - 16)
+        }
+
+        let otiDIBPath = OTIFileTransfer.encodeMacPeerPath(dibURL.path)
+        let otiBMPPath = OTIFileTransfer.encodeMacPeerPath(bmpURL.path)
+        try session.sendClipboardDIB(imageFilePath: otiDIBPath, bitmapImageFilePath: otiBMPPath)
+        onLog?("USB TX: clipboard DIB (\(encoded.width)x\(encoded.height), dib=\(encoded.dib.count)B, bmp=\(encoded.bmp.count)B)")
+        return true
+    }
+
+    /// Updates clipboard echo suppression when the local Mac pasteboard changes.
+    /// Clears active remote-file loop state so subsequent intentional re-copies
+    /// from the peer work normally, and records fingerprints of locally copied
+    /// files/images so a third-party sync tool bouncing them back is ignored.
+    public func noteLocalClipboardChanged(fingerprints: [ClipboardFileFingerprint]) {
+        let now = Date()
+        activeRemoteClipboardFiles.removeAll()
+        activeRemoteDIBHashes.removeAll()
+        suppressedEchoSizes.removeAll()
+        pruneClipboardEchoState(now: now)
+        for fp in fingerprints {
+            recentLocalClipboardItems.append(RecentLocalClipboardItem(
+                sha256: fp.sha256,
+                fileExtension: fp.fileExtension,
+                size: fp.size,
+                recordedAt: now))
+        }
+        if recentLocalClipboardItems.count > 64 {
+            recentLocalClipboardItems.removeFirst(recentLocalClipboardItems.count - 64)
+        }
+    }
+
+    public static func sha256(of data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
+    public static func sha256(ofFileAt url: URL, maxBytes: UInt64 = 32 * 1024 * 1024) -> Data? {
+        guard url.isFileURL else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size <= maxBytes,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            guard let chunk = try? handle.read(upToCount: 262_144), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return Data(hasher.finalize())
+    }
+
+    /// Identifies Windows cache paths created by third-party cross-device
+    /// clipboard sync tools (e.g. WeType writing `<13-digit-ms>_d.png` under
+    /// `AppData\LocalLow`) when they materialize synced images on Windows.
+    /// Downloading those back over USB triggers a ping-pong loop when both
+    /// KMLink and another clipboard sync tool are active simultaneously.
+    public static func isPeerClipboardSyncCachePath(_ path: String) -> Bool {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/").lowercased()
+        if normalized.contains("/appdata/locallow/tencent/wetype/") {
+            return true
+        }
+        if normalized.contains("/appdata/locallow/") {
+            let name = normalized.split(separator: "/").last.map(String.init) ?? ""
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "bmp", "gif", "webp"]
+            if let dot = name.lastIndex(of: ".") {
+                let ext = String(name[name.index(after: dot)...])
+                let stem = String(name[..<dot])
+                if imageExts.contains(ext), stem.hasSuffix("_d") {
+                    let prefix = stem.dropLast(2)
+                    if prefix.count == 13 && prefix.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Returns true for local macOS cache paths written by third-party
+    /// cross-device clipboard sync tools (e.g. WeType writing `<13-digit-ms>.png`
+    /// under Caches/Temp/WeType directories). Skipping these prevents overwriting
+    /// Windows's native `CF_DIB` clipboard with a virtual `CB_Format_File`.
+    public static func isLocalClipboardSyncCachePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        if lower.contains("/wetype/") || lower.contains("tencent.wetype") {
+            return true
+        }
+        let inCacheOrTemp = lower.contains("/library/caches/")
+            || lower.contains("/library/application support/")
+            || lower.contains("/library/group containers/")
+            || lower.hasPrefix("/var/folders/")
+            || lower.hasPrefix("/private/var/folders/")
+            || lower.hasPrefix("/tmp/")
+            || lower.hasPrefix("/private/tmp/")
+        if inCacheOrTemp {
+            let name = lower.split(separator: "/").last.map(String.init) ?? ""
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "bmp", "gif", "webp"]
+            if let dot = name.lastIndex(of: ".") {
+                let ext = String(name[name.index(after: dot)...])
+                var stem = String(name[..<dot])
+                if stem.hasSuffix("_d") {
+                    stem = String(stem.dropLast(2))
+                }
+                if imageExts.contains(ext),
+                   stem.count == 13,
+                   stem.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func pruneClipboardEchoState(now: Date) {
+        activeRemoteClipboardFiles.removeAll { now.timeIntervalSince($0.receivedAt) > Self.activeRemoteEchoWindow }
+        recentLocalClipboardItems.removeAll { now.timeIntervalSince($0.recordedAt) > Self.recentLocalEchoWindow }
+        activeRemoteDIBHashes.removeAll { now.timeIntervalSince($0.receivedAt) > Self.activeRemoteEchoWindow }
+        recentLocalDIBHashes.removeAll { now.timeIntervalSince($0.recordedAt) > Self.recentLocalEchoWindow }
+        suppressedEchoSizes = suppressedEchoSizes.filter { now.timeIntervalSince($0.value) <= Self.suppressedEchoSizeWindow }
     }
 
     /// Drain pending frames. Call from a timer or a background loop.
@@ -878,11 +1177,21 @@ public final class USBLink {
                         // Drop the placeholder when the peer errored or sent no data.
                         try? state.handle.close()
                         try? FileManager.default.removeItem(at: state.temporaryURL)
-                        try? FileManager.default.removeItem(at: state.finalURL)
+                        if case .file = state.kind {
+                            try? FileManager.default.removeItem(at: state.finalURL)
+                        }
                         incomingFiles[fileID] = nil
                         let reason = failed ? "peer error" : "no data"
-                        onLog?("File RX failed: \(state.finalURL.lastPathComponent) (\(reason))")
-                        onFileReceiveFailed?(state.finalURL.lastPathComponent)
+                        switch state.kind {
+                        case .file:
+                            onLog?("File RX failed: \(state.finalURL.lastPathComponent) (\(reason))")
+                            onFileReceiveFailed?(state.finalURL.lastPathComponent)
+                        case .clipboardDIB(let cleanupPaths):
+                            onLog?("Clipboard DIB RX failed: \(state.finalURL.lastPathComponent) (\(reason))")
+                            for path in cleanupPaths {
+                                try? session.sendDeleteSrcTempFile(path: path)
+                            }
+                        }
                     } else {
                         finishIncomingFile(id: fileID, state: state)
                     }
@@ -919,26 +1228,42 @@ public final class USBLink {
 
             if cmd == OTIBridge.clipboardCommand,
                let text = OTIBridge.clipboardText(from: frame.payload) {
+                activeRemoteClipboardFiles.removeAll()
+                activeRemoteDIBHashes.removeAll()
+                suppressedEchoSizes.removeAll()
                 onClipboard?(text)
             } else if cmd == OTIBridge.clipboardCommand,
-                      !OTIFileTransfer.parseNodeInfoList(frame.payload).isEmpty {
-                // The peer announced files (clipboard copy / drag). Dump the raw
-                // announcement first: the peer rejects IDs we invent ("No such
-                // process"), so the session/fileID it assigned has to be read out
-                // of this frame.
-                let xml = String(decoding: frame.payload, as: UTF8.self)
-                onLog?("File RX announce: len=\(frame.payload.count) head=\(xml.prefix(320)) tail=\(xml.suffix(360))")
-                requestFiles(OTIFileTransfer.parseNodeInfoList(frame.payload))
+                      let imageInfo = OTIBridge.clipboardImage(from: frame.payload) {
+                guard clipboardFileReceiveEnabled else {
+                    onLog?("Clipboard DIB RX skipped (clipboard receive disabled)")
+                    continue
+                }
+                requestClipboardDIB(imageInfo)
             } else if cmd == OTIBridge.clipboardCommand {
-                // Windows sent a clipboard frame we could not decode — dump what
-                // actually arrived so the parser can be fixed instead of guessed.
-                let xml = String(decoding: frame.payload, as: UTF8.self)
-                let bodyStart = xml.range(of: "<OTIMSG>")
-                let preview = bodyStart.map { String(xml[$0.lowerBound...].prefix(400)) } ?? String(xml.prefix(400))
-                let hasContent = xml.contains("CP_Content") ? "yes" : "no"
-                let formats = xml.contains("CB_Format_Text") ? "Text"
-                    : (xml.contains("CB_Format_UnicodeText") ? "UnicodeText" : "other")
-                onLog?("Clipboard RX undecoded: len=\(frame.payload.count) CP_Content=\(hasContent) format=\(formats) body=\(preview)")
+                let nodes = OTIFileTransfer.parseNodeInfoList(frame.payload)
+                if !nodes.isEmpty {
+                    guard clipboardFileReceiveEnabled else {
+                        onLog?("File RX skipped (clipboard receive disabled, \(nodes.count) file(s))")
+                        continue
+                    }
+                    // The peer announced files (clipboard copy / drag). Dump the raw
+                    // announcement first: the peer rejects IDs we invent ("No such
+                    // process"), so the session/fileID it assigned has to be read out
+                    // of this frame.
+                    let xml = String(decoding: frame.payload, as: UTF8.self)
+                    onLog?("File RX announce: len=\(frame.payload.count) head=\(xml.prefix(320)) tail=\(xml.suffix(360))")
+                    requestFiles(nodes)
+                } else {
+                    // Windows sent a clipboard frame we could not decode — dump what
+                    // actually arrived so the parser can be fixed instead of guessed.
+                    let xml = String(decoding: frame.payload, as: UTF8.self)
+                    let bodyStart = xml.range(of: "<OTIMSG>")
+                    let preview = bodyStart.map { String(xml[$0.lowerBound...].prefix(512)) } ?? String(xml.prefix(512))
+                    let hasContent = xml.contains("CP_Content") ? "yes" : "no"
+                    let formats = xml.contains("CB_Format_Text") ? "Text"
+                        : (xml.contains("CB_Format_UnicodeText") ? "UnicodeText" : "other")
+                    onLog?("Clipboard RX undecoded: len=\(frame.payload.count) CP_Content=\(hasContent) format=\(formats) body=\(preview)")
+                }
             } else if cmd == OTIBridge.switchToRemote {
                 loggedOutByPeer = false
                 setPeerOnline(true)
@@ -1006,6 +1331,10 @@ public final class USBLink {
                 }
             } else if cmd == OTIBridge.getRemoteDraggingInfo {
                 try sendStagedDragInfoIfAvailable()
+            } else if cmd == OTIBridge.deleteSrcTempFile {
+                if let rawPath = OTIBridge.deleteTempFilePath(from: frame.payload) {
+                    handleDeleteStagedTempFile(rawPath)
+                }
             } else if cmd == OTIBridge.postRemoteKMPreference {
                 if let pref = OTIBridge.parsePeerKMPreference(from: frame.payload) {
                     let clipText = pref.clipOption.map(String.init) ?? "?"
@@ -1060,7 +1389,11 @@ public final class USBLink {
 
     private func requestFiles(_ nodes: [OTIFileNode]) {
         guard !nodes.isEmpty else { return }
-        try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        let now = Date()
+        pruneClipboardEchoState(now: now)
+        incomingBatchCounter &+= 1
+        let batchID = incomingBatchCounter
+        var createdDir = false
         for node in nodes {
             if node.isDirectory {
                 let dirName = node.path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? node.path
@@ -1068,9 +1401,23 @@ public final class USBLink {
                 onFileReceiveFailed?("\(dirName) (folder not supported)")
                 continue
             }
-            let id = nextDownloadID()
             // Windows paths arrive as C:\dir\name.ext; keep only the file name.
             let name = node.path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init)
+            let displayName = (name?.isEmpty == false ? name! : node.path)
+            if Self.isPeerClipboardSyncCachePath(node.path) {
+                onLog?("File RX skipped (peer clipboard-sync cache): \(displayName) (\(node.size)B)")
+                continue
+            }
+            if node.size > 0, let suppressedAt = suppressedEchoSizes[node.size],
+               now.timeIntervalSince(suppressedAt) <= Self.suppressedEchoSizeWindow {
+                onLog?("File RX skipped (suppressed clipboard echo loop): \(displayName) (\(node.size)B)")
+                continue
+            }
+            if !createdDir {
+                try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+                createdDir = true
+            }
+            let id = nextDownloadID()
             let finalName = (name?.isEmpty == false ? name! : "file-\(id)")
             let finalURL = uniqueDestination(for: finalName)
             let tempURL = finalURL.appendingPathExtension("part")
@@ -1079,10 +1426,11 @@ public final class USBLink {
                 onFileReceiveFailed?("cannot create \(tempURL.path)")
                 continue
             }
-            incomingFiles[id] = IncomingFile(handle: handle, temporaryURL: tempURL,
+            incomingFiles[id] = IncomingFile(kind: .file, handle: handle, temporaryURL: tempURL,
                                              finalURL: finalURL, expectedSize: node.size,
-                                             totalChunks: 0, received: 0,
-                                             receivedData: false,
+                                             totalChunks: 0, batchID: batchID,
+                                             sourcePath: node.path, hasher: SHA256(),
+                                             received: 0, receivedData: false,
                                              createdAt: node.createdAt,
                                              modifiedAt: node.modifiedAt)
             requestedNodes[id] = node
@@ -1100,6 +1448,64 @@ public final class USBLink {
                 onFileReceiveFailed?("download request failed: \(error)")
             }
         }
+    }
+
+    private func requestClipboardDIB(_ info: ClipboardImageInfo) {
+        var cleanupPaths = [info.imageFilePath]
+        if let bitmapPath = info.bitmapImageFilePath,
+           !bitmapPath.isEmpty,
+           bitmapPath.caseInsensitiveCompare(info.imageFilePath) != .orderedSame {
+            cleanupPaths.append(bitmapPath)
+        }
+        incomingBatchCounter &+= 1
+        let batchID = incomingBatchCounter
+        let id = nextDownloadID()
+        let name = info.imageFilePath.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? "dib-\(id)"
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kmlink-dib-\(id)-\(UUID().uuidString).part")
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: tempURL) else {
+            onLog?("Clipboard DIB RX: cannot create temp file for \(name)")
+            return
+        }
+        incomingFiles[id] = IncomingFile(kind: .clipboardDIB(cleanupPaths: cleanupPaths),
+                                         handle: handle, temporaryURL: tempURL,
+                                         finalURL: tempURL, expectedSize: 0,
+                                         totalChunks: 0, batchID: batchID,
+                                         sourcePath: info.imageFilePath, hasher: SHA256(),
+                                         received: 0, receivedData: false,
+                                         createdAt: nil, modifiedAt: nil)
+        requestedNodes[id] = OTIFileNode(path: info.imageFilePath, size: 0)
+        let request = OTIFileTransfer.encodeDownloadRequest(
+            multiSessionID: id,
+            files: [(fileID: id, path: info.imageFilePath, destinationPath: tempURL.path, rawPath: nil)])
+        do {
+            try sessionSendDownloadRequest(request)
+            onLog?("Clipboard DIB RX: requested \(name) (id=\(id))")
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tempURL)
+            incomingFiles[id] = nil
+            requestedNodes[id] = nil
+            onLog?("Clipboard DIB RX request failed: \(error)")
+        }
+    }
+
+    private func handleDeleteStagedTempFile(_ rawPath: String) {
+        let localPath = OTIFileTransfer.decodeMacPeerPath(rawPath)
+        let std = URL(fileURLWithPath: localPath).standardizedFileURL.path
+        guard let idx = stagedClipboardImageFiles.firstIndex(where: { $0.standardizedFileURL.path == std }) else {
+            onLog?("USB RX: Cmd_Delete_Src_Temp_File ignored (not a staged clipboard file): \(URL(fileURLWithPath: localPath).lastPathComponent)")
+            return
+        }
+        let inUse = outgoingTransfers.contains { tx in
+            tx.files.contains { URL(fileURLWithPath: $0.path).standardizedFileURL.path == std }
+        }
+        guard !inUse else { return }
+        let url = stagedClipboardImageFiles.remove(at: idx)
+        try? FileManager.default.removeItem(at: url)
+        allowedDownloadPaths.remove(std)
+        onLog?("Clipboard DIB cache cleaned: \(url.lastPathComponent)")
     }
 
     private func sessionSendDownloadRequest(_ payload: Data) throws {
@@ -1133,7 +1539,9 @@ public final class USBLink {
             allowedPaths: allowedPaths,
             blocksPerFrame: burst)
         outgoingTransfers.append(transfer)
-        onLog?("USB file TX queued: session=\(request.multiSessionID) files=\(request.files.count) burst=\(burst) block(s)")
+        let reqNames = request.files.prefix(3).map { URL(fileURLWithPath: $0.path).lastPathComponent }.joined(separator: ", ")
+        let moreNames = request.files.count > 3 ? ", …" : ""
+        onLog?("USB file TX queued: session=\(request.multiSessionID) files=\(request.files.count) [\(reqNames)\(moreNames)] burst=\(burst) block(s)")
     }
 
     private func clearAllOutgoingTransfers(errorReason: String?) {
@@ -1471,6 +1879,7 @@ public final class USBLink {
         }
         if !data.isEmpty {
             state.handle.write(data)
+            state.hasher.update(data: data)
             state.received += UInt64(data.count)
         }
         state.receivedData = true
@@ -1487,9 +1896,78 @@ public final class USBLink {
         incomingFiles[id] = nil
         requestedNodes.removeValue(forKey: id)
         failedFileIDs.remove(id)
+
+        if case .clipboardDIB(let cleanupPaths) = state.kind {
+            defer {
+                try? FileManager.default.removeItem(at: state.temporaryURL)
+                for path in cleanupPaths {
+                    try? session.sendDeleteSrcTempFile(path: path)
+                }
+            }
+            let raw = (try? Data(contentsOf: state.temporaryURL)) ?? Data()
+            guard let decoded = OTIDIB.decodeToPNG(from: raw) else {
+                let headHex = raw.prefix(32).map { String(format: "%02x", $0) }.joined(separator: " ")
+                onLog?("Clipboard DIB RX decode failed (\(raw.count)B head=[\(headHex)])")
+                return
+            }
+            let now = Date()
+            pruneClipboardEchoState(now: now)
+            let dibHash = Self.sha256(of: decoded.canonicalDIB)
+            let isLocalEcho = recentLocalDIBHashes.contains { $0.sha256 == dibHash }
+            let isRemoteEcho = activeRemoteDIBHashes.contains { $0.sha256 == dibHash }
+            if isLocalEcho || isRemoteEcho {
+                let reason = isLocalEcho ? "local clipboard echo" : "remote clipboard echo"
+                onLog?("Clipboard DIB RX skipped (\(reason)): \(decoded.width)x\(decoded.height)")
+                return
+            }
+            activeRemoteDIBHashes.append((sha256: dibHash, receivedAt: now))
+            if activeRemoteDIBHashes.count > 16 {
+                activeRemoteDIBHashes.removeFirst(activeRemoteDIBHashes.count - 16)
+            }
+            onLog?("Clipboard DIB RX complete: \(decoded.width)x\(decoded.height) (raw=\(raw.count)B -> png=\(decoded.png.count)B)")
+            onClipboardImage?(decoded.png)
+            return
+        }
+
+        let digest = Data(state.hasher.finalize())
+        let ext = state.finalURL.pathExtension.lowercased()
+        let now = Date()
+        pruneClipboardEchoState(now: now)
+
+        let isLocalEcho = recentLocalClipboardItems.contains { item in
+            item.sha256 == digest && item.size == state.received
+                && (item.fileExtension.isEmpty || ext.isEmpty || item.fileExtension == ext)
+        }
+        let isRemoteLoopEcho = activeRemoteClipboardFiles.contains { item in
+            item.batchID != state.batchID
+                && item.sha256 == digest
+                && item.size == state.received
+                && item.fileExtension == ext
+                && FileManager.default.fileExists(atPath: item.finalURL.path)
+        }
+        if isLocalEcho || isRemoteLoopEcho {
+            try? FileManager.default.removeItem(at: state.temporaryURL)
+            if state.received > 0 {
+                suppressedEchoSizes[state.received] = now
+            }
+            let reason = isLocalEcho ? "local clipboard echo" : "remote clipboard echo loop"
+            onLog?("File RX skipped (\(reason)): \(state.finalURL.lastPathComponent) (\(state.received)B)")
+            return
+        }
+
         do {
             try FileManager.default.moveItem(at: state.temporaryURL, to: state.finalURL)
             applyFileTimestamps(created: state.createdAt, modified: state.modifiedAt, toPath: state.finalURL.path)
+            activeRemoteClipboardFiles.append(ActiveRemoteClipboardFile(
+                sha256: digest,
+                fileExtension: ext,
+                size: state.received,
+                finalURL: state.finalURL,
+                batchID: state.batchID,
+                receivedAt: now))
+            if activeRemoteClipboardFiles.count > 64 {
+                activeRemoteClipboardFiles.removeFirst(activeRemoteClipboardFiles.count - 64)
+            }
             onLog?("File RX complete: \(state.finalURL.lastPathComponent) (\(state.received)B)")
             onFileReceived?(state.finalURL)
         } catch {

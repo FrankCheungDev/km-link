@@ -388,4 +388,24 @@ final class ClipboardSync {
             return wrote
         }, onSuccess: onApplied)
     }
+
+    /// Reads the standardized paths of any file URLs currently on the local
+    /// pasteboard on the dedicated clipboard queue, so received-file cleanup
+    /// never deletes files that are still ready for ⌘V.
+    func currentFilePathsSnapshot(_ completion: @escaping (Set<String>) -> Void) {
+        queue.async { [weak self] in
+            var paths = Set(self?.lastAppliedRemoteFilePaths ?? [])
+            let pasteboard = NSPasteboard.general
+            #if compiler(>=6.1)
+            if #available(macOS 15.4, *), pasteboard.accessBehavior == .alwaysDeny {
+                completion(paths)
+                return
+            }
+            #endif
+            for url in USBLink.readFileURLs(from: pasteboard) {
+                paths.insert(url.standardizedFileURL.path)
+            }
+            completion(paths)
+        }
+    }
 }

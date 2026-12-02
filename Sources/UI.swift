@@ -23,8 +23,10 @@ final class AppModel {
     private let km: KMEngine
     private let settings = AppSettings.shared
     private let previewMode: Bool
+    var isPreviewMode: Bool { previewMode }
     private var permissionTimer: DispatchSourceTimer?
     private var autoConnectTimer: DispatchSourceTimer?
+    private var receivedCleanupTimer: DispatchSourceTimer?
     private var usbSwitchAckTimer: DispatchSourceTimer?
     private var workspaceObserver: NSObjectProtocol?
     private var hidMouseTuned = false
@@ -106,6 +108,14 @@ final class AppModel {
         aTimer.resume()
         autoConnectTimer = aTimer
 
+        let cTimer = DispatchSource.makeTimerSource(queue: .main)
+        cTimer.schedule(deadline: .now() + 5.0, repeating: 3600.0, leeway: .seconds(60))
+        cTimer.setEventHandler { [weak self] in
+            self?.runReceivedFileCleanup(manual: false)
+        }
+        cTimer.resume()
+        receivedCleanupTimer = cTimer
+
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -124,6 +134,9 @@ final class AppModel {
     }
 
     deinit {
+        permissionTimer?.cancel()
+        autoConnectTimer?.cancel()
+        receivedCleanupTimer?.cancel()
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
         }
@@ -487,8 +500,84 @@ final class AppModel {
         clipboard.sendEnabled = settings.clipboardSendEnabled
         clipboard.receiveEnabled = settings.clipboardReceiveEnabled
         node.setClipboardFileReceiveEnabled(clipboardEnabled && settings.clipboardReceiveEnabled)
+        node.setDownloadsDirectory(settings.downloadsDirectory)
+        if !previewMode, settings.receiveAutoCleanRetention.maxAgeSeconds != nil {
+            runReceivedFileCleanup(manual: false)
+        }
         if connected != nil {
             tuneOTIHIDMouse()
+        }
+    }
+
+    func openReceivedFilesFolder() {
+        let dir = settings.downloadsDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    func loadReceivedFolderStats(_ completion: @escaping (ReceivedFileCleanup.FolderStats) -> Void) {
+        if previewMode {
+            completion(ReceivedFileCleanup.FolderStats(fileCount: 0, totalBytes: 0))
+            return
+        }
+        let dir = settings.downloadsDirectory
+        let onlyTagged = settings.cleanOnlyTaggedReceivedFiles
+        DispatchQueue.global(qos: .utility).async {
+            let stats = ReceivedFileCleanup.folderStats(in: dir, onlyTaggedFiles: onlyTagged)
+            DispatchQueue.main.async { completion(stats) }
+        }
+    }
+
+    func runReceivedFileCleanup(
+        manual: Bool,
+        completion: ((ReceivedFileCleanup.CleanResult, ReceivedFileCleanup.FolderStats) -> Void)? = nil
+    ) {
+        if previewMode {
+            completion?(
+                ReceivedFileCleanup.CleanResult(removedCount: 0, removedBytes: 0, skippedProtectedCount: 0),
+                ReceivedFileCleanup.FolderStats(fileCount: 0, totalBytes: 0))
+            return
+        }
+        let dir = settings.downloadsDirectory
+        let onlyTagged = settings.cleanOnlyTaggedReceivedFiles
+        let maxAge: TimeInterval? = manual ? nil : settings.receiveAutoCleanRetention.maxAgeSeconds
+        if !manual && maxAge == nil {
+            if let completion {
+                loadReceivedFolderStats { stats in
+                    completion(
+                        ReceivedFileCleanup.CleanResult(removedCount: 0, removedBytes: 0, skippedProtectedCount: 0),
+                        stats)
+                }
+            }
+            return
+        }
+        let pendingPaths = Set(pendingClipboardFiles.map { $0.standardizedFileURL.path })
+        clipboard.currentFilePathsSnapshot { [weak self] clipboardPaths in
+            let protected = pendingPaths.union(clipboardPaths)
+            DispatchQueue.global(qos: .utility).async {
+                let result = ReceivedFileCleanup.clean(
+                    directory: dir,
+                    maxAge: maxAge,
+                    protectedPaths: protected,
+                    onlyTaggedFiles: onlyTagged)
+                let stats = ReceivedFileCleanup.folderStats(in: dir, onlyTaggedFiles: onlyTagged)
+                DispatchQueue.main.async {
+                    if result.removedCount > 0 {
+                        let sizeStr = ByteCountFormatter.string(
+                            fromByteCount: Int64(result.removedBytes),
+                            countStyle: .file)
+                        let mode = manual ? "Cleaned" : "Auto-cleaned"
+                        self?.appendLog("\(mode) \(result.removedCount) received file(s) (\(sizeStr))")
+                    } else if manual {
+                        if result.skippedProtectedCount > 0 {
+                            self?.appendLog("Cleanup skipped \(result.skippedProtectedCount) file(s) currently on clipboard")
+                        } else {
+                            self?.appendLog("Received files folder is already empty")
+                        }
+                    }
+                    completion?(result, stats)
+                }
+            }
         }
     }
 
@@ -980,9 +1069,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         let show = NSMenuItem(title: "Show KMLink", action: #selector(showWindow), keyEquivalent: "o")
         let send = NSMenuItem(title: "Send Files…", action: #selector(sendFiles), keyEquivalent: "f")
+        let openReceived = NSMenuItem(title: "Open Received Files Folder", action: #selector(openReceivedFolder), keyEquivalent: "")
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         let quit = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q")
-        for item in [show, send, settings, quit] { item.target = self }
+        for item in [show, send, openReceived, settings, quit] { item.target = self }
         kmMenuItem.target = self
         kmMenuItem.action = #selector(toggleKMFromMenu)
         clipboardMenuItem.target = self
@@ -993,6 +1083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(clipboardMenuItem)
         menu.addItem(.separator())
         menu.addItem(send)
+        menu.addItem(openReceived)
         menu.addItem(settings)
         menu.addItem(.separator())
         menu.addItem(quit)
@@ -1025,10 +1116,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showSettings() {
         if settingsController == nil {
             settingsController = SettingsWindowController(model: model)
+        } else {
+            settingsController?.refreshFolderStats()
         }
         settingsController?.showWindow(nil)
         settingsController?.window?.center()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func openReceivedFolder() {
+        model.openReceivedFilesFolder()
     }
 
     @objc private func sendFiles() {

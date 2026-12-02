@@ -56,10 +56,7 @@ public final class USBLink {
     public var onFileReceived: ((URL) -> Void)?
     public var onFileReceiveFailed: ((String) -> Void)?
     /// Files arriving from the peer are written here (set from the UI).
-    public var downloadsDirectory: URL = FileManager.default
-        .urls(for: .downloadsDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("KMLink", isDirectory: true)
-        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/KMLink")
+    public var downloadsDirectory: URL = AppSettings.ReceiveFolderLocation.caches.directoryURL
     /// Temp staging directory for Mac -> Windows `CB_Format_DIB` clipboard images.
     public var clipboardImageCacheDirectory: URL = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -1958,6 +1955,7 @@ public final class USBLink {
         do {
             try FileManager.default.moveItem(at: state.temporaryURL, to: state.finalURL)
             applyFileTimestamps(created: state.createdAt, modified: state.modifiedAt, toPath: state.finalURL.path)
+            ReceivedFileCleanup.stampReceivedTimestamp(at: state.finalURL, date: now)
             activeRemoteClipboardFiles.append(ActiveRemoteClipboardFile(
                 sha256: digest,
                 fileExtension: ext,

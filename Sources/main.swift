@@ -1705,6 +1705,103 @@ private func runSelfTest() -> Int32 {
                        "USBLink.stop() must remove remaining staged clipboard DIB cache files")
         print("PASS: Bidirectional CB_Format_DIB image clipboard & echo guards")
 
+        // 24. Received-file folder settings & safe retention cleanup
+        try assertTrue(
+            AppSettings.ReceiveFolderLocation.caches.directoryURL.path.hasSuffix("/KMLink/ReceivedFiles")
+            && AppSettings.ReceiveFolderLocation.downloads.directoryURL.path.hasSuffix("/KMLink")
+            && AppSettings.ReceiveAutoCleanRetention.off.maxAgeSeconds == nil
+            && AppSettings.ReceiveAutoCleanRetention.hours24.maxAgeSeconds == 24 * 3600
+            && AppSettings.ReceiveAutoCleanRetention.days7.maxAgeSeconds == 7 * 24 * 3600
+            && AppSettings.ReceiveAutoCleanRetention.days30.maxAgeSeconds == 30 * 24 * 3600,
+            "ReceiveFolderLocation and ReceiveAutoCleanRetention definitions must match expected paths and durations")
+
+        let cleanDir = loopDir.appendingPathComponent("received-clean-test", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanDir, withIntermediateDirectories: true)
+        let refNow = Date()
+        let oldWindowsDate = Date(timeIntervalSince1970: 1_577_836_800) // 2020-01-01
+
+        let freshBackdated = cleanDir.appendingPathComponent("fresh-old-mtime.pdf")
+        let expiredFile = cleanDir.appendingPathComponent("expired-report.pdf")
+        let protectedExpired = cleanDir.appendingPathComponent("still-on-clipboard.pdf")
+        let activePart = cleanDir.appendingPathComponent("downloading.bin.part")
+        let hiddenMeta = cleanDir.appendingPathComponent(".DS_Store")
+
+        try Data(repeating: 0x41, count: 100).write(to: freshBackdated)
+        try FileManager.default.setAttributes([.creationDate: oldWindowsDate, .modificationDate: oldWindowsDate],
+                                              ofItemAtPath: freshBackdated.path)
+        ReceivedFileCleanup.stampReceivedTimestamp(at: freshBackdated, date: refNow.addingTimeInterval(-300))
+
+        try Data(repeating: 0x42, count: 250).write(to: expiredFile)
+        ReceivedFileCleanup.stampReceivedTimestamp(at: expiredFile, date: refNow.addingTimeInterval(-(25 * 3600)))
+
+        try Data(repeating: 0x43, count: 300).write(to: protectedExpired)
+        ReceivedFileCleanup.stampReceivedTimestamp(at: protectedExpired, date: refNow.addingTimeInterval(-(48 * 3600)))
+
+        try Data(repeating: 0x44, count: 500).write(to: activePart)
+        try Data(repeating: 0x45, count: 64).write(to: hiddenMeta)
+
+        let statsBefore = ReceivedFileCleanup.folderStats(in: cleanDir)
+        try assertTrue(statsBefore.fileCount == 3 && statsBefore.totalBytes == 650,
+                       "folderStats must count only completed regular visible files (got=\(statsBefore))")
+
+        let autoResult = ReceivedFileCleanup.clean(
+            directory: cleanDir,
+            maxAge: 24 * 3600,
+            now: refNow,
+            protectedPaths: [protectedExpired.standardizedFileURL.path])
+        try assertTrue(autoResult.removedCount == 1 && autoResult.removedBytes == 250 && autoResult.skippedProtectedCount == 1
+                       && FileManager.default.fileExists(atPath: freshBackdated.path)
+                       && !FileManager.default.fileExists(atPath: expiredFile.path)
+                       && FileManager.default.fileExists(atPath: protectedExpired.path)
+                       && FileManager.default.fileExists(atPath: activePart.path)
+                       && FileManager.default.fileExists(atPath: hiddenMeta.path),
+                       "Auto-clean must honor receivedAt xattr (not old Windows mtime), delete expired files, and preserve clipboard/.part/hidden files")
+
+        let manualResult = ReceivedFileCleanup.clean(
+            directory: cleanDir,
+            maxAge: nil,
+            now: refNow,
+            protectedPaths: [protectedExpired.standardizedFileURL.path])
+        let statsAfterManual = ReceivedFileCleanup.folderStats(in: cleanDir)
+        try assertTrue(manualResult.removedCount == 1 && manualResult.removedBytes == 100 && manualResult.skippedProtectedCount == 1
+                       && !FileManager.default.fileExists(atPath: freshBackdated.path)
+                       && FileManager.default.fileExists(atPath: protectedExpired.path)
+                       && FileManager.default.fileExists(atPath: activePart.path)
+                       && statsAfterManual.fileCount == 1 && statsAfterManual.totalBytes == 300,
+                       "Manual Clean Now must remove non-protected files while preserving clipboard and active .part downloads")
+
+        // Custom-folder safety: onlyTaggedFiles=true must never count or delete unrelated user files
+        let customDir = loopDir.appendingPathComponent("custom-user-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+        let userPersonalDoc = customDir.appendingPathComponent("personal-notes.txt")
+        let kmTaggedExpired = customDir.appendingPathComponent("from-windows-old.pdf")
+        let kmTaggedFresh = customDir.appendingPathComponent("from-windows-new.pdf")
+        try Data(repeating: 0x50, count: 400).write(to: userPersonalDoc)
+        try FileManager.default.setAttributes([.creationDate: oldWindowsDate, .modificationDate: oldWindowsDate],
+                                              ofItemAtPath: userPersonalDoc.path)
+        try Data(repeating: 0x51, count: 150).write(to: kmTaggedExpired)
+        ReceivedFileCleanup.stampReceivedTimestamp(at: kmTaggedExpired, date: refNow.addingTimeInterval(-(30 * 3600)))
+        try Data(repeating: 0x52, count: 180).write(to: kmTaggedFresh)
+        ReceivedFileCleanup.stampReceivedTimestamp(at: kmTaggedFresh, date: refNow.addingTimeInterval(-60))
+
+        let customStats = ReceivedFileCleanup.folderStats(in: customDir, onlyTaggedFiles: true)
+        try assertTrue(customStats.fileCount == 2 && customStats.totalBytes == 330,
+                       "Custom folder stats must ignore untagged user files (got=\(customStats))")
+        let customAuto = ReceivedFileCleanup.clean(
+            directory: customDir, maxAge: 24 * 3600, now: refNow, onlyTaggedFiles: true)
+        try assertTrue(customAuto.removedCount == 1
+                       && FileManager.default.fileExists(atPath: userPersonalDoc.path)
+                       && !FileManager.default.fileExists(atPath: kmTaggedExpired.path)
+                       && FileManager.default.fileExists(atPath: kmTaggedFresh.path),
+                       "Custom folder auto-clean must never delete untagged user files")
+        let customManual = ReceivedFileCleanup.clean(
+            directory: customDir, maxAge: nil, now: refNow, onlyTaggedFiles: true)
+        try assertTrue(customManual.removedCount == 1
+                       && FileManager.default.fileExists(atPath: userPersonalDoc.path)
+                       && !FileManager.default.fileExists(atPath: kmTaggedFresh.path),
+                       "Custom folder manual Clean Now must only delete KMLink-tagged files")
+        print("PASS: Received-file folder settings & safe retention cleanup")
+
         print("ALL SELFTESTS PASSED")
         return 0
     } catch {
